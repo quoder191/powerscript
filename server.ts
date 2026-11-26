@@ -38,10 +38,6 @@ const WORKER_RESULT_PREFIX = '__PS_WORKER_RESULT__:';
 const DIST_DIR = path.resolve(__dirname, 'dist');
 
 function resolveListenPort(): number {
-  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT);
-  if (Number.isInteger(defaultAppPort) && defaultAppPort > 0 && defaultAppPort <= 65535) {
-    return defaultAppPort;
-  }
   const envPort = process.env.PORT?.trim();
   const nginxPort = process.env.NGINX_PORT?.trim();
   if (envPort && (!nginxPort || envPort !== nginxPort)) {
@@ -49,6 +45,10 @@ function resolveListenPort(): number {
     if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
       return parsed;
     }
+  }
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT);
+  if (Number.isInteger(defaultAppPort) && defaultAppPort > 0 && defaultAppPort <= 65535) {
+    return defaultAppPort;
   }
   return 3000;
 }
@@ -581,7 +581,7 @@ export function probeOsSandboxCapabilities(forceRefresh = false): OsSandboxCapab
 
   if (process.platform === 'linux') {
     const permRes = spawnSync(process.execPath, ['--permission', '-e', 'process.exit(0)'], {
-      timeout: 2000,
+      timeout: 800,
       stdio: 'ignore',
     });
     nodePermissionFlag = permRes.status === 0;
@@ -589,42 +589,44 @@ export function probeOsSandboxCapabilities(forceRefresh = false): OsSandboxCapab
     const prRes = spawnSync(
       'prlimit',
       ['--cpu=5', '--fsize=0', '--nofile=32', '--core=0', process.execPath, '-e', 'process.exit(0)'],
-      { timeout: 2000, stdio: 'ignore' }
+      { timeout: 800, stdio: 'ignore' }
     );
     prlimitAvailable = prRes.status === 0;
 
-    const unshareRes = spawnSync(
-      'unshare',
-      ['--net', '--ipc', '--uts', '--pid', '--fork', '--mount', 'sh', '-c', 'exit 0'],
-      { timeout: 2000, stdio: 'ignore' }
-    );
-    unshareNamespacesAvailable = unshareRes.status === 0;
-
-    const setprivRes = spawnSync(
-      'setpriv',
-      ['--reuid=65534', '--regid=65534', '--clear-groups', '--no-new-privs', 'id', '-u'],
-      { timeout: 2000, encoding: 'utf8' }
-    );
-    unprivilegedUidDropAvailable =
-      setprivRes.status === 0 && String(setprivRes.stdout ?? '').trim() === '65534';
-
-    const probeTmp = mkdtempSync(path.join(os.tmpdir(), 'ps-probe-mount-'));
-    try {
-      const mountRes = spawnSync(
+    if (isRootUid) {
+      const unshareRes = spawnSync(
         'unshare',
-        [
-          '--mount',
-          'sh',
-          '-c',
-          'mount -t tmpfs -o size=1M,ro,noexec,nosuid,nodev tmpfs "$1" && test -d "$1"',
-          'ps-probe',
-          probeTmp,
-        ],
-        { timeout: 2000, stdio: 'ignore' }
+        ['--net', '--ipc', '--uts', '--pid', '--fork', '--mount', 'sh', '-c', 'exit 0'],
+        { timeout: 800, stdio: 'ignore' }
       );
-      mountRoTmpfsAvailable = mountRes.status === 0;
-    } finally {
-      rmSync(probeTmp, { recursive: true, force: true });
+      unshareNamespacesAvailable = unshareRes.status === 0;
+
+      const setprivRes = spawnSync(
+        'setpriv',
+        ['--reuid=65534', '--regid=65534', '--clear-groups', '--no-new-privs', 'id', '-u'],
+        { timeout: 800, encoding: 'utf8' }
+      );
+      unprivilegedUidDropAvailable =
+        setprivRes.status === 0 && String(setprivRes.stdout ?? '').trim() === '65534';
+
+      const probeTmp = mkdtempSync(path.join(os.tmpdir(), 'ps-probe-mount-'));
+      try {
+        const mountRes = spawnSync(
+          'unshare',
+          [
+            '--mount',
+            'sh',
+            '-c',
+            'mount -t tmpfs -o size=1M,ro,noexec,nosuid,nodev tmpfs "$1" && test -d "$1"',
+            'ps-probe',
+            probeTmp,
+          ],
+          { timeout: 800, stdio: 'ignore' }
+        );
+        mountRoTmpfsAvailable = mountRes.status === 0;
+      } finally {
+        rmSync(probeTmp, { recursive: true, force: true });
+      }
     }
   } else {
     unavailableControls.push(`Linux namespaces/prlimit/setpriv unavailable on ${process.platform}`);
@@ -1340,6 +1342,16 @@ function isSameOriginHeaderValid(
   const allowedHosts = new Set<string>();
   if (typeof req.headers.host === 'string' && req.headers.host.trim()) {
     allowedHosts.add(req.headers.host.trim().toLowerCase());
+  }
+  if (typeof process.env.APP_URL === 'string' && process.env.APP_URL.trim()) {
+    try {
+      const appUrl = new URL(process.env.APP_URL.trim());
+      if (appUrl.protocol === 'http:' || appUrl.protocol === 'https:') {
+        allowedHosts.add(appUrl.host.toLowerCase());
+      }
+    } catch {
+      // Ignore malformed APP_URL
+    }
   }
   // CRITICAL: Only trust X-Forwarded-Host when socket connection originated from an explicitly configured trusted proxy
   if (trustedProxyUsed) {
@@ -2252,7 +2264,7 @@ async function startServer(): Promise<void> {
     app.get('*', (_req, res) => {
       res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; child-src 'self' blob: data:; frame-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; child-src 'self' blob: data:; frame-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
       );
       res.sendFile(path.join(DIST_DIR, 'index.html'));
     });
@@ -2262,6 +2274,11 @@ async function startServer(): Promise<void> {
     console.log(
       `[PowerScript Sandbox Server] Listening on http://0.0.0.0:${PORT} | mode=${resolveDeploymentMode()} | osSandboxEnforced=${osCaps.enforced}`
     );
+  });
+
+  server.once('error', (err) => {
+    console.error('[PowerScript Server Listen Error]', err);
+    process.exit(1);
   });
 
   server.requestTimeout = 15_000;
