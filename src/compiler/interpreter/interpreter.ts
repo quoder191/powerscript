@@ -1,7 +1,9 @@
 import {
   BlockStatementNode,
   ClassDeclarationNode,
+  ExportDeclarationNode,
   ExpressionNode,
+  ImportStatementNode,
   MatchPattern,
   ParamNode,
   ProgramNode,
@@ -375,6 +377,10 @@ export interface InterpreterOptions extends ExecuteAsyncOptions {
   breakpoints?: number[];
   startPaused?: boolean;
   onPause?: (snapshot: DebugSnapshot) => void;
+  entryFilePath?: string;
+  resolvedModules?: Record<string, ProgramNode>;
+  jsonModules?: Record<string, unknown>;
+  moduleImportMap?: Record<string, Record<string, string>>;
 }
 
 export class ASTInterpreter {
@@ -388,12 +394,15 @@ export class ASTInterpreter {
   private readonly installedPkgs = new Map<string, Record<string, unknown>>();
   private readonly activeTimeouts = new Set<ReturnType<typeof setTimeout>>();
   private readonly activeIntervals = new Set<ReturnType<typeof setInterval>>();
+  private readonly moduleExportsCache = new Map<string, Record<string, unknown>>();
   private readonly stdinQueue: string[];
   private readonly options: InterpreterOptions;
   private readonly securityPolicy: CompilerSecurityPolicy;
   private readonly networkManager: NetworkPolicyManager;
   private sandboxGlobalThis: Record<string, unknown> | null = null;
 
+  private currentModulePath: string;
+  private currentModuleExports: Record<string, unknown> | null = null;
   private globalEnv: Environment;
   private activeEnv: Environment;
   private breakpoints: Set<number>;
@@ -410,6 +419,7 @@ export class ASTInterpreter {
 
   constructor(options: InterpreterOptions = {}) {
     this.options = options;
+    this.currentModulePath = options.entryFilePath ?? '<entry>';
     const pm = new SecurityPolicyManager(options.securityPolicy);
     this.securityPolicy = pm.policy;
     this.networkManager = pm.getNetworkManager();
@@ -691,6 +701,7 @@ export class ASTInterpreter {
           val = this.makeBorrow(val, stmt.name);
         }
         env.define(stmt.name, val, stmt.mutable, stmt.mutable ? 'variable' : 'const');
+        if (stmt.isExported) this.registerModuleExport(stmt.name, env);
         return val;
       }
 
@@ -698,22 +709,18 @@ export class ASTInterpreter {
         let last: unknown = undefined;
         for (const d of stmt.declarations) {
           last = await this.execStatement(d, env);
+          if (stmt.isExported && !d.isExported) {
+            this.registerModuleExport(d.name, env);
+          }
         }
         return last;
       }
 
-      case 'ImportStatement': {
-        const mod = this.loadModule(stmt.modulePath);
-        if (stmt.namedImports.length > 0) {
-          for (const key of stmt.namedImports) {
-            env.define(key, (mod as Record<string, unknown>)[key], false, 'import');
-          }
-        } else {
-          const bind = stmt.alias ?? stmt.defaultImport ?? 'mod';
-          env.define(bind, mod, false, 'import');
-        }
-        return mod;
-      }
+      case 'ImportStatement':
+        return this.execImportStatement(stmt, env);
+
+      case 'ExportDeclaration':
+        return this.execExportDeclaration(stmt, env);
 
       case 'FunctionDeclaration': {
         const fnObj: EjsCallable = {
@@ -724,6 +731,7 @@ export class ASTInterpreter {
           closure: env,
         };
         env.define(stmt.name, fnObj, false, 'function');
+        if (stmt.isExported) this.registerModuleExport(stmt.name, env);
         return fnObj;
       }
 
@@ -761,6 +769,7 @@ export class ASTInterpreter {
           }
         }
         env.define(stmt.name, classDef, false, 'class');
+        if (stmt.isExported) this.registerModuleExport(stmt.name, env);
         return classDef;
       }
 
@@ -772,6 +781,7 @@ export class ASTInterpreter {
           closure: env,
         };
         env.define(stmt.name, structDef, false, 'struct');
+        if (stmt.isExported) this.registerModuleExport(stmt.name, env);
         return structDef;
       }
 
@@ -798,8 +808,10 @@ export class ASTInterpreter {
             };
           }
         }
-        env.define(stmt.name, Object.freeze(enumObj), false, 'enum');
-        return enumObj;
+        const frozenEnum = Object.freeze(enumObj);
+        env.define(stmt.name, frozenEnum, false, 'enum');
+        if (stmt.isExported) this.registerModuleExport(stmt.name, env);
+        return frozenEnum;
       }
 
       case 'TraitDeclaration':
@@ -2340,6 +2352,211 @@ export class ASTInterpreter {
     this.pointerEvents.push({ op: 'drop', name: String(p.name), state: 'dropped', detail: 'released' });
   }
 
+  private async execImportStatement(stmt: ImportStatementNode, env: Environment): Promise<unknown> {
+    const mod = await this.loadModuleAsync(stmt.modulePath);
+    if (stmt.sideEffectOnly) {
+      return mod;
+    }
+
+    const specifiers =
+      stmt.namedSpecifiers && stmt.namedSpecifiers.length > 0
+        ? stmt.namedSpecifiers
+        : stmt.namedImports.map((name) => ({ imported: name, local: name }));
+
+    if (stmt.defaultImport) {
+      const hasDefault =
+        mod && typeof mod === 'object' && Object.prototype.hasOwnProperty.call(mod, 'default');
+      env.define(stmt.defaultImport, hasDefault ? mod.default : mod, false, 'import');
+    }
+
+    if (stmt.namespaceImport) {
+      env.define(stmt.namespaceImport, mod, false, 'import');
+    } else if (!stmt.defaultImport && specifiers.length === 0) {
+      const bind = stmt.alias ?? 'mod';
+      env.define(bind, mod, false, 'import');
+    }
+
+    for (const spec of specifiers) {
+      env.defineAlias(
+        spec.local,
+        () => (mod as Record<string, unknown>)[spec.imported],
+        undefined,
+        false,
+        'import'
+      );
+    }
+
+    return mod;
+  }
+
+  private async execExportDeclaration(stmt: ExportDeclarationNode, env: Environment): Promise<unknown> {
+    const exportsObj = this.currentModuleExports;
+
+    if (stmt.exportAll && stmt.source) {
+      const reMod = await this.loadModuleAsync(stmt.source);
+      if (exportsObj) {
+        if (stmt.exportAllAlias) {
+          exportsObj[stmt.exportAllAlias] = reMod;
+        } else {
+          for (const key of Object.keys(reMod)) {
+            if (key !== 'default' && key !== '__esModule') {
+              Object.defineProperty(exportsObj, key, {
+                enumerable: true,
+                configurable: true,
+                get: () => reMod[key],
+              });
+            }
+          }
+        }
+      }
+      return reMod;
+    }
+
+    if (stmt.specifiers && stmt.specifiers.length > 0) {
+      if (stmt.source) {
+        const reMod = await this.loadModuleAsync(stmt.source);
+        if (exportsObj) {
+          for (const s of stmt.specifiers) {
+            if (s.local === '*') {
+              exportsObj[s.exported] = reMod;
+            } else {
+              Object.defineProperty(exportsObj, s.exported, {
+                enumerable: true,
+                configurable: true,
+                get: () => reMod[s.local],
+              });
+            }
+          }
+        }
+        return reMod;
+      }
+      if (exportsObj) {
+        for (const s of stmt.specifiers) {
+          Object.defineProperty(exportsObj, s.exported, {
+            enumerable: true,
+            configurable: true,
+            get: () => env.get(s.local),
+          });
+        }
+      }
+      return exportsObj;
+    }
+
+    if (stmt.isDefault) {
+      if (stmt.defaultExpression) {
+        const val = await this.evalExpr(stmt.defaultExpression, env);
+        if (exportsObj) exportsObj.default = val;
+        return val;
+      }
+      if (stmt.declaration) {
+        const val = await this.execStatement(stmt.declaration, env);
+        const declName = this.getDeclExportName(stmt.declaration);
+        if (exportsObj) {
+          if (declName) {
+            Object.defineProperty(exportsObj, 'default', {
+              enumerable: true,
+              configurable: true,
+              get: () => env.get(declName),
+            });
+          } else {
+            exportsObj.default = val;
+          }
+        }
+        return val;
+      }
+    }
+
+    if (stmt.declaration) {
+      const val = await this.execStatement(stmt.declaration, env);
+      if (exportsObj) {
+        for (const name of this.getAllDeclExportNames(stmt.declaration)) {
+          Object.defineProperty(exportsObj, name, {
+            enumerable: true,
+            configurable: true,
+            get: () => env.get(name),
+          });
+        }
+      }
+      return val;
+    }
+
+    return undefined;
+  }
+
+  private getDeclExportName(stmt: StatementNode): string | null {
+    switch (stmt.kind) {
+      case 'FunctionDeclaration':
+      case 'ClassDeclaration':
+      case 'StructDeclaration':
+      case 'EnumDeclaration':
+      case 'VarDeclaration':
+        return stmt.name;
+      default:
+        return null;
+    }
+  }
+
+  private registerModuleExport(name: string, env: Environment): void {
+    const exportsObj = this.currentModuleExports;
+    if (!exportsObj) return;
+    Object.defineProperty(exportsObj, name, {
+      enumerable: true,
+      configurable: true,
+      get: () => env.get(name),
+    });
+  }
+
+  private getAllDeclExportNames(stmt: StatementNode): string[] {
+    if (stmt.kind === 'MultiVarDeclaration') {
+      return stmt.declarations.map((d) => d.name);
+    }
+    const single = this.getDeclExportName(stmt);
+    return single ? [single] : [];
+  }
+
+  private async loadModuleAsync(rawPath: string): Promise<Record<string, unknown>> {
+    const mappedPath = this.options.moduleImportMap?.[this.currentModulePath]?.[rawPath];
+    if (mappedPath) {
+      if (this.options.jsonModules && Object.prototype.hasOwnProperty.call(this.options.jsonModules, mappedPath)) {
+        const parsed = this.options.jsonModules[mappedPath];
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...(parsed as Record<string, unknown>), default: parsed };
+        }
+        return { default: parsed };
+      }
+
+      const program = this.options.resolvedModules?.[mappedPath];
+      if (program) {
+        const cached = this.moduleExportsCache.get(mappedPath);
+        if (cached) return cached;
+
+        const exportsObj: Record<string, unknown> = {};
+        Object.defineProperty(exportsObj, '__esModule', { value: true, enumerable: false });
+        this.moduleExportsCache.set(mappedPath, exportsObj);
+
+        const modEnv = new Environment(this.globalEnv, `module:${mappedPath}`);
+        const prevPath = this.currentModulePath;
+        const prevExports = this.currentModuleExports;
+        this.currentModulePath = mappedPath;
+        this.currentModuleExports = exportsObj;
+        this.callStack.push({ name: mappedPath, line: 1 });
+        try {
+          for (const s of program.body) {
+            if (this.aborted) throw new ExitSignal('Stopped by debugger');
+            await this.execStatement(s, modEnv);
+          }
+        } finally {
+          this.callStack.pop();
+          this.currentModulePath = prevPath;
+          this.currentModuleExports = prevExports;
+        }
+        return exportsObj;
+      }
+    }
+
+    return this.loadModule(rawPath);
+  }
+
   private loadModule(path: string): Record<string, unknown> {
     const cleaned = String(path).trim().replace(/^(\.\/|@)/, '');
     const key = cleaned.startsWith('stdlib/') ? cleaned : `stdlib/${cleaned}`;
@@ -2565,8 +2782,21 @@ export class ASTInterpreter {
         String(url ?? ''),
         opts
       );
-      const ct = res.headers?.get?.('content-type') || '';
-      return ct.includes('application/json') ? res.json() : res.text();
+      const ct = (res.headers?.get?.('content-type') || '').toLowerCase();
+      const rawText = await res.text();
+      if (ct.includes('application/json')) {
+        const trimmed = rawText.trim();
+        if (!trimmed) return null;
+        if (trimmed.startsWith('<')) {
+          throw new Error(`FetchError: Expected JSON response but received HTML/markup (HTTP ${res.status})`);
+        }
+        try {
+          return JSON.parse(trimmed);
+        } catch {
+          throw new Error(`FetchError: Server returned invalid JSON body (HTTP ${res.status})`);
+        }
+      }
+      return rawText;
     });
 
     // Strings & Collections (18-34)

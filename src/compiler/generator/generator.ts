@@ -3,15 +3,28 @@ import {
   ClassDeclarationNode,
   DeferStatementNode,
   EnumDeclarationNode,
+  ExportDeclarationNode,
   ExpressionNode,
   FunctionDeclarationNode,
+  ImportStatementNode,
   MatchArmNode,
   ParamNode,
   ProgramNode,
   StatementNode,
   StructDeclarationNode,
+  VarDeclarationNode,
 } from '../ast/nodes.ts';
 import { buildRuntimePrelude } from '../stdlib/index.ts';
+
+export type ModuleSyntaxMode = 'sandbox' | 'esm' | 'module-factory';
+
+export interface ResolvedImportInfo {
+  specifier: string;
+  kind: 'builtin' | 'local' | 'external' | 'missing';
+  resolvedPath?: string;
+  esmSpecifier?: string;
+  builtinKey?: string;
+}
 
 export interface GeneratorOptions {
   includeRuntime?: boolean;
@@ -20,6 +33,8 @@ export interface GeneratorOptions {
   interactiveAsync?: boolean;
   minify?: boolean;
   refFunctionParams?: Record<string, boolean[]>;
+  moduleSyntax?: ModuleSyntaxMode;
+  resolvedImports?: Record<string, ResolvedImportInfo>;
 }
 
 export interface SourceMapping {
@@ -60,6 +75,8 @@ export class Generator {
   private readonly interactiveAsync: boolean;
   private readonly minify: boolean;
   private readonly refFunctionParams: Record<string, boolean[]>;
+  private readonly moduleSyntax: ModuleSyntaxMode;
+  private readonly resolvedImports: Record<string, ResolvedImportInfo>;
   private readonly mappings: SourceMapping[] = [];
   private readonly scopeRefStack: Array<Map<string, boolean>> = [new Map()];
   private indentLevel = 0;
@@ -72,6 +89,8 @@ export class Generator {
     this.interactiveAsync = options.interactiveAsync ?? false;
     this.minify = options.minify ?? false;
     this.refFunctionParams = options.refFunctionParams ?? {};
+    this.moduleSyntax = options.moduleSyntax ?? 'sandbox';
+    this.resolvedImports = options.resolvedImports ?? {};
   }
 
   private pushRefScope(): void {
@@ -153,14 +172,16 @@ export class Generator {
     const lines: string[] = [];
     let currentGenLine = 1;
 
-    if (this.includeRuntime) {
+    const wrapBlockForPrelude = this.includeRuntime && this.moduleSyntax !== 'esm';
+
+    if (this.includeRuntime && this.moduleSyntax !== 'module-factory') {
       const prelude = buildRuntimePrelude().trimEnd();
       lines.push(prelude);
       currentGenLine += prelude.split('\n').length;
     }
 
     const bodyLines: string[] = [];
-    if (this.includeRuntime) {
+    if (wrapBlockForPrelude) {
       bodyLines.push('{');
       currentGenLine++;
     }
@@ -178,7 +199,7 @@ export class Generator {
       currentGenLine += stmtLines.length;
     }
 
-    if (this.includeRuntime) {
+    if (wrapBlockForPrelude) {
       bodyLines.push('}');
     }
 
@@ -288,102 +309,162 @@ export class Generator {
     return out.join('\n');
   }
 
-  private emitStatement(stmt: StatementNode): string {
+  private wrapDirectExport(code: string, names: string[], isExported: boolean, pad: string): string {
+    if (!isExported) return code;
+    if (this.moduleSyntax === 'esm') {
+      return `${pad}export ${code.trimStart()}`;
+    }
+    if (this.moduleSyntax === 'module-factory') {
+      const exportsLines = names.map(
+        (name) =>
+          `${pad}Object.defineProperty(__ejs_exports, ${JSON.stringify(name)}, { enumerable: true, configurable: true, get: () => ${name} });`
+      );
+      return `${code}\n${exportsLines.join('\n')}`;
+    }
+    return code;
+  }
+
+  private emitVarDeclaration(stmt: VarDeclarationNode): string {
+    const pad = this.indent();
+    const keyword = stmt.mutable ? 'let' : 'const';
+    if (stmt.pointerMode === 'cpp_ref') {
+      const refInit = stmt.initializer
+        ? this.emitAddrOf(stmt.initializer, stmt.name, Boolean(stmt.typeAnnotation?.isConst))
+        : `__ejs.addrOf(() => null, null, ${JSON.stringify(stmt.name)}, ${Boolean(stmt.typeAnnotation?.isConst)})`;
+      this.setScopeRef(stmt.name, true);
+      return `${pad}const ${stmt.name} = ${refInit};`;
+    }
+
+    this.setScopeRef(stmt.name, false);
+
+    if (!stmt.initializer) {
+      if (stmt.pointerMode === 'ptr' || stmt.pointerMode === 'unique' || stmt.pointerMode === 'weak') {
+        return `${pad}${keyword} ${stmt.name} = null;`;
+      }
+      if (stmt.typeAnnotation) {
+        return `${pad}${keyword} ${stmt.name} = ${this.defaultValueForType(stmt.typeAnnotation.name)};`;
+      }
+      return `${pad}${keyword} ${stmt.name};`;
+    }
+
+    if (
+      stmt.pointerMode === 'ptr' &&
+      stmt.initializer.kind === 'PointerExpression' &&
+      (stmt.initializer.op === 'addr' || stmt.initializer.op === 'borrow')
+    ) {
+      const ptrInit = this.emitAddrOf(
+        stmt.initializer.argument,
+        stmt.name,
+        Boolean(stmt.typeAnnotation?.isConst)
+      );
+      return `${pad}${keyword} ${stmt.name} = ${ptrInit};`;
+    }
+
+    let initExpr = this.emitExpression(stmt.initializer);
+    if (
+      stmt.pointerMode === 'own' &&
+      stmt.initializer.kind !== 'PointerExpression'
+    ) {
+      initExpr = `__ejs.own(${initExpr}, ${JSON.stringify(stmt.name)})`;
+    } else if (
+      stmt.pointerMode === 'shared' &&
+      stmt.initializer.kind !== 'PointerExpression'
+    ) {
+      initExpr = `__ejs.share(${initExpr}, ${JSON.stringify(stmt.name)})`;
+    } else if (stmt.pointerMode === 'ref') {
+      if (
+        stmt.initializer.kind === 'PointerExpression' &&
+        (stmt.initializer.op === 'borrow' || stmt.initializer.op === 'addr')
+      ) {
+        initExpr = `__ejs.borrow(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
+      } else if (stmt.initializer.kind !== 'PointerExpression') {
+        initExpr = `__ejs.borrow(${initExpr}, ${JSON.stringify(stmt.name)})`;
+      }
+    } else if (stmt.initializer.kind === 'PointerExpression') {
+      if (stmt.initializer.op === 'own') {
+        initExpr = `__ejs.own(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
+      } else if (stmt.initializer.op === 'move') {
+        initExpr = `__ejs.move(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
+      } else if (stmt.initializer.op === 'borrow') {
+        initExpr = `__ejs.borrow(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
+      } else if (stmt.initializer.op === 'shared') {
+        initExpr = `__ejs.share(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
+      }
+    }
+    return `${pad}${keyword} ${stmt.name} = ${initExpr};`;
+  }
+
+  private emitStatement(stmt: StatementNode, allowDirectExport = true): string {
     const pad = this.indent();
 
     switch (stmt.kind) {
       case 'VarDeclaration': {
-        const keyword = stmt.mutable ? 'let' : 'const';
-        if (stmt.pointerMode === 'cpp_ref') {
-          const refInit = stmt.initializer
-            ? this.emitAddrOf(stmt.initializer, stmt.name, Boolean(stmt.typeAnnotation?.isConst))
-            : `__ejs.addrOf(() => null, null, ${JSON.stringify(stmt.name)}, ${Boolean(stmt.typeAnnotation?.isConst)})`;
-          this.setScopeRef(stmt.name, true);
-          return `${pad}const ${stmt.name} = ${refInit};`;
+        const declCode = this.emitVarDeclaration(stmt);
+        return this.wrapDirectExport(
+          declCode,
+          [stmt.name],
+          Boolean(allowDirectExport && stmt.isExported),
+          pad
+        );
+      }
+
+      case 'MultiVarDeclaration': {
+        if (allowDirectExport && stmt.isExported && this.moduleSyntax === 'esm') {
+          return stmt.declarations
+            .map((d) => `${pad}export ${this.emitVarDeclaration(d).trimStart()}`)
+            .join('\n');
         }
-
-        this.setScopeRef(stmt.name, false);
-
-        if (!stmt.initializer) {
-          if (stmt.pointerMode === 'ptr' || stmt.pointerMode === 'unique' || stmt.pointerMode === 'weak') {
-            return `${pad}${keyword} ${stmt.name} = null;`;
-          }
-          if (stmt.typeAnnotation) {
-            return `${pad}${keyword} ${stmt.name} = ${this.defaultValueForType(stmt.typeAnnotation.name)};`;
-          }
-          return `${pad}${keyword} ${stmt.name};`;
-        }
-
-        if (
-          stmt.pointerMode === 'ptr' &&
-          stmt.initializer.kind === 'PointerExpression' &&
-          (stmt.initializer.op === 'addr' || stmt.initializer.op === 'borrow')
-        ) {
-          const ptrInit = this.emitAddrOf(
-            stmt.initializer.argument,
-            stmt.name,
-            Boolean(stmt.typeAnnotation?.isConst)
+        const declsCode = stmt.declarations.map((d) => this.emitVarDeclaration(d)).join('\n');
+        if (allowDirectExport && stmt.isExported && this.moduleSyntax === 'module-factory') {
+          const exportsLines = stmt.declarations.map(
+            (d) =>
+              `${pad}Object.defineProperty(__ejs_exports, ${JSON.stringify(d.name)}, { enumerable: true, configurable: true, get: () => ${d.name} });`
           );
-          return `${pad}${keyword} ${stmt.name} = ${ptrInit};`;
+          return `${declsCode}\n${exportsLines.join('\n')}`;
         }
-
-        let initExpr = this.emitExpression(stmt.initializer);
-        if (
-          stmt.pointerMode === 'own' &&
-          stmt.initializer.kind !== 'PointerExpression'
-        ) {
-          initExpr = `__ejs.own(${initExpr}, ${JSON.stringify(stmt.name)})`;
-        } else if (
-          stmt.pointerMode === 'shared' &&
-          stmt.initializer.kind !== 'PointerExpression'
-        ) {
-          initExpr = `__ejs.share(${initExpr}, ${JSON.stringify(stmt.name)})`;
-        } else if (stmt.pointerMode === 'ref') {
-          if (
-            stmt.initializer.kind === 'PointerExpression' &&
-            (stmt.initializer.op === 'borrow' || stmt.initializer.op === 'addr')
-          ) {
-            initExpr = `__ejs.borrow(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
-          } else if (stmt.initializer.kind !== 'PointerExpression') {
-            initExpr = `__ejs.borrow(${initExpr}, ${JSON.stringify(stmt.name)})`;
-          }
-        } else if (stmt.initializer.kind === 'PointerExpression') {
-          if (stmt.initializer.op === 'own') {
-            initExpr = `__ejs.own(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
-          } else if (stmt.initializer.op === 'move') {
-            initExpr = `__ejs.move(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
-          } else if (stmt.initializer.op === 'borrow') {
-            initExpr = `__ejs.borrow(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
-          } else if (stmt.initializer.op === 'shared') {
-            initExpr = `__ejs.share(${this.emitExpression(stmt.initializer.argument)}, ${JSON.stringify(stmt.name)})`;
-          }
-        }
-        return `${pad}${keyword} ${stmt.name} = ${initExpr};`;
+        return declsCode;
       }
 
-      case 'MultiVarDeclaration':
-        return stmt.declarations.map((d) => this.emitStatement(d)).join('\n');
+      case 'ImportStatement':
+        return this.emitImportStatement(stmt);
 
-      case 'ImportStatement': {
-        const modExpr = `__ejs.loadModule(${JSON.stringify(stmt.modulePath)})`;
-        if (stmt.namedImports.length > 0) {
-          return `${pad}const { ${stmt.namedImports.join(', ')} } = ${modExpr};`;
+      case 'ExportDeclaration':
+        return this.emitExportDeclaration(stmt);
+
+      case 'FunctionDeclaration': {
+        const fnCode = this.emitFunctionDecl(
+          stmt,
+          Boolean(allowDirectExport && stmt.isExported && this.moduleSyntax === 'esm')
+        );
+        if (allowDirectExport && stmt.isExported && this.moduleSyntax === 'module-factory') {
+          return `${fnCode}\n${pad}Object.defineProperty(__ejs_exports, ${JSON.stringify(stmt.name)}, { enumerable: true, configurable: true, get: () => ${stmt.name} });`;
         }
-        const bindName = stmt.alias ?? stmt.defaultImport ?? 'mod';
-        return `${pad}const ${bindName} = ${modExpr};`;
+        return fnCode;
       }
-
-      case 'FunctionDeclaration':
-        return this.emitFunctionDecl(stmt);
 
       case 'ClassDeclaration':
-        return this.emitClassDecl(stmt);
+        return this.wrapDirectExport(
+          this.emitClassDecl(stmt),
+          [stmt.name],
+          Boolean(allowDirectExport && stmt.isExported),
+          pad
+        );
 
       case 'StructDeclaration':
-        return this.emitStructDecl(stmt);
+        return this.wrapDirectExport(
+          this.emitStructDecl(stmt),
+          [stmt.name],
+          Boolean(allowDirectExport && stmt.isExported),
+          pad
+        );
 
       case 'EnumDeclaration':
-        return this.emitEnumDecl(stmt);
+        return this.wrapDirectExport(
+          this.emitEnumDecl(stmt),
+          [stmt.name],
+          Boolean(allowDirectExport && stmt.isExported),
+          pad
+        );
 
       case 'TraitDeclaration':
         return `${pad}// trait ${stmt.name} (validated at compile time)`;
@@ -480,14 +561,283 @@ export class Generator {
     }
   }
 
-  private emitFunctionDecl(fn: FunctionDeclarationNode): string {
+  private emitImportStatement(stmt: ImportStatementNode): string {
+    const pad = this.indent();
+    const resolved = this.resolvedImports[stmt.modulePath];
+    const specifiers =
+      stmt.namedSpecifiers && stmt.namedSpecifiers.length > 0
+        ? stmt.namedSpecifiers
+        : stmt.namedImports.map((name) => ({ imported: name, local: name }));
+
+    if (this.moduleSyntax === 'esm') {
+      const targetSpec = resolved?.esmSpecifier ?? stmt.modulePath;
+      if (stmt.sideEffectOnly) {
+        return `${pad}import ${JSON.stringify(targetSpec)};`;
+      }
+      const parts: string[] = [];
+      if (stmt.defaultImport) {
+        parts.push(stmt.defaultImport);
+      } else if (stmt.alias && !stmt.namespaceImport && specifiers.length === 0) {
+        parts.push(stmt.alias);
+      }
+      if (stmt.namespaceImport) {
+        parts.push(`* as ${stmt.namespaceImport}`);
+      }
+      if (specifiers.length > 0) {
+        const namedList = specifiers
+          .map((s) => (s.imported === s.local ? s.local : `${s.imported} as ${s.local}`))
+          .join(', ');
+        parts.push(`{ ${namedList} }`);
+      }
+      if (parts.length === 0) {
+        return `${pad}import ${JSON.stringify(targetSpec)};`;
+      }
+      return `${pad}import ${parts.join(', ')} from ${JSON.stringify(targetSpec)};`;
+    }
+
+    const modCall =
+      this.moduleSyntax === 'module-factory'
+        ? `${this.interactiveAsync ? 'await ' : ''}__ejs_require(${JSON.stringify(stmt.modulePath)}, __ejs_module_id)`
+        : `__ejs.loadModule(${JSON.stringify(stmt.modulePath)})`;
+
+    if (stmt.sideEffectOnly) {
+      return `${pad}${modCall};`;
+    }
+
+    const lines: string[] = [];
+    const hasDefault = Boolean(stmt.defaultImport);
+    const hasNamespace = Boolean(stmt.namespaceImport);
+    const hasNamed = specifiers.length > 0;
+
+    if (!hasDefault && !hasNamespace && hasNamed) {
+      const bindings = specifiers
+        .map((s) => (s.imported === s.local ? s.local : `${s.imported}: ${s.local}`))
+        .join(', ');
+      return `${pad}const { ${bindings} } = ${modCall};`;
+    }
+
+    if (!hasDefault && hasNamespace && !hasNamed) {
+      return `${pad}const ${stmt.namespaceImport} = ${modCall};`;
+    }
+
+    if (!hasDefault && !hasNamespace && !hasNamed) {
+      const bindName = stmt.alias ?? 'mod';
+      return `${pad}const ${bindName} = ${modCall};`;
+    }
+
+    const modVar = this.nextTemp('__mod');
+    lines.push(`${pad}const ${modVar} = ${modCall};`);
+    if (stmt.defaultImport) {
+      lines.push(
+        `${pad}const ${stmt.defaultImport} = (${modVar} && typeof ${modVar} === "object" && Object.prototype.hasOwnProperty.call(${modVar}, "default")) ? ${modVar}.default : ${modVar};`
+      );
+    }
+    if (stmt.namespaceImport) {
+      lines.push(`${pad}const ${stmt.namespaceImport} = ${modVar};`);
+    }
+    if (hasNamed) {
+      const bindings = specifiers
+        .map((s) => (s.imported === s.local ? s.local : `${s.imported}: ${s.local}`))
+        .join(', ');
+      lines.push(`${pad}const { ${bindings} } = ${modVar};`);
+    }
+    return lines.join('\n');
+  }
+
+  private emitExportDeclaration(stmt: ExportDeclarationNode): string {
+    const pad = this.indent();
+
+    if (this.moduleSyntax === 'esm') {
+      const resolvedSource = stmt.source
+        ? this.resolvedImports[stmt.source]?.esmSpecifier ?? stmt.source
+        : undefined;
+
+      if (stmt.exportAll && resolvedSource) {
+        return stmt.exportAllAlias
+          ? `${pad}export * as ${stmt.exportAllAlias} from ${JSON.stringify(resolvedSource)};`
+          : `${pad}export * from ${JSON.stringify(resolvedSource)};`;
+      }
+
+      if (stmt.specifiers && stmt.specifiers.length > 0) {
+        const specs = stmt.specifiers
+          .map((s) => (s.local === s.exported ? s.local : `${s.local} as ${s.exported}`))
+          .join(', ');
+        return resolvedSource
+          ? `${pad}export { ${specs} } from ${JSON.stringify(resolvedSource)};`
+          : `${pad}export { ${specs} };`;
+      }
+
+      if (stmt.isDefault) {
+        if (stmt.defaultExpression) {
+          return `${pad}export default ${this.emitExpression(stmt.defaultExpression)};`;
+        }
+        if (stmt.declaration) {
+          if (stmt.declaration.kind === 'FunctionDeclaration') {
+            return `${pad}export default ${this.emitFunctionDecl(stmt.declaration, false).trimStart()}`;
+          }
+          if (stmt.declaration.kind === 'ClassDeclaration') {
+            return `${pad}export default ${this.emitClassDecl(stmt.declaration).trimStart()}`;
+          }
+          const inner = this.emitStatement(stmt.declaration, false);
+          const declName = this.getDeclExportName(stmt.declaration);
+          return declName ? `${inner}\n${pad}export default ${declName};` : inner;
+        }
+      }
+
+      if (stmt.declaration) {
+        const inner = this.emitStatement(stmt.declaration, false);
+        if (
+          stmt.declaration.kind === 'VarDeclaration' ||
+          stmt.declaration.kind === 'ClassDeclaration' ||
+          stmt.declaration.kind === 'StructDeclaration' ||
+          stmt.declaration.kind === 'EnumDeclaration'
+        ) {
+          return `${pad}export ${inner.trimStart()}`;
+        }
+        if (stmt.declaration.kind === 'FunctionDeclaration') {
+          return this.emitFunctionDecl(stmt.declaration, true);
+        }
+        if (stmt.declaration.kind === 'MultiVarDeclaration') {
+          return stmt.declaration.declarations
+            .map((d) => `${pad}export ${this.emitVarDeclaration(d).trimStart()}`)
+            .join('\n');
+        }
+        return inner;
+      }
+
+      return `${pad}// export`;
+    }
+
+    if (this.moduleSyntax === 'module-factory') {
+      const lines: string[] = [];
+      const awaitKw = this.interactiveAsync ? 'await ' : '';
+
+      if (stmt.exportAll && stmt.source) {
+        const reVar = this.nextTemp('__re');
+        lines.push(
+          `${pad}const ${reVar} = ${awaitKw}__ejs_require(${JSON.stringify(stmt.source)}, __ejs_module_id);`
+        );
+        if (stmt.exportAllAlias) {
+          lines.push(`${pad}__ejs_exports[${JSON.stringify(stmt.exportAllAlias)}] = ${reVar};`);
+        } else {
+          lines.push(
+            `${pad}for (const __k of Object.keys(${reVar})) { if (__k !== "default" && __k !== "__esModule") Object.defineProperty(__ejs_exports, __k, { enumerable: true, configurable: true, get: () => ${reVar}[__k] }); }`
+          );
+        }
+        return lines.join('\n');
+      }
+
+      if (stmt.specifiers && stmt.specifiers.length > 0) {
+        if (stmt.source) {
+          const reVar = this.nextTemp('__re');
+          lines.push(
+            `${pad}const ${reVar} = ${awaitKw}__ejs_require(${JSON.stringify(stmt.source)}, __ejs_module_id);`
+          );
+          for (const s of stmt.specifiers) {
+            if (s.local === '*') {
+              lines.push(`${pad}__ejs_exports[${JSON.stringify(s.exported)}] = ${reVar};`);
+            } else {
+              lines.push(
+                `${pad}Object.defineProperty(__ejs_exports, ${JSON.stringify(s.exported)}, { enumerable: true, configurable: true, get: () => ${reVar}[${JSON.stringify(s.local)}] });`
+              );
+            }
+          }
+        } else {
+          for (const s of stmt.specifiers) {
+            lines.push(
+              `${pad}Object.defineProperty(__ejs_exports, ${JSON.stringify(s.exported)}, { enumerable: true, configurable: true, get: () => ${s.local} });`
+            );
+          }
+        }
+        return lines.join('\n');
+      }
+
+      if (stmt.isDefault) {
+        if (stmt.defaultExpression) {
+          lines.push(`${pad}__ejs_exports.default = ${this.emitExpression(stmt.defaultExpression)};`);
+          return lines.join('\n');
+        }
+        if (stmt.declaration) {
+          const inner =
+            stmt.declaration.kind === 'FunctionDeclaration'
+              ? this.emitFunctionDecl(stmt.declaration, false)
+              : this.emitStatement(stmt.declaration, false);
+          lines.push(inner);
+          const declName = this.getDeclExportName(stmt.declaration);
+          if (declName) {
+            lines.push(
+              `${pad}Object.defineProperty(__ejs_exports, "default", { enumerable: true, configurable: true, get: () => ${declName} });`
+            );
+          }
+          return lines.join('\n');
+        }
+      }
+
+      if (stmt.declaration) {
+        const inner =
+          stmt.declaration.kind === 'FunctionDeclaration'
+            ? this.emitFunctionDecl(stmt.declaration, false)
+            : this.emitStatement(stmt.declaration, false);
+        lines.push(inner);
+        const exportedNames = this.getAllDeclExportNames(stmt.declaration);
+        for (const name of exportedNames) {
+          lines.push(
+            `${pad}Object.defineProperty(__ejs_exports, ${JSON.stringify(name)}, { enumerable: true, configurable: true, get: () => ${name} });`
+          );
+        }
+        return lines.join('\n');
+      }
+
+      return `${pad}// export`;
+    }
+
+    // 'sandbox' mode: strip ES module export keywords so IIFE/VM executes cleanly
+    if (stmt.exportAll && stmt.source) {
+      return `${pad}__ejs.loadModule(${JSON.stringify(stmt.source)});`;
+    }
+    if (stmt.specifiers && stmt.source) {
+      return `${pad}__ejs.loadModule(${JSON.stringify(stmt.source)});`;
+    }
+    if (stmt.isDefault && stmt.defaultExpression) {
+      return `${pad}const __ejs_default_export = ${this.emitExpression(stmt.defaultExpression)};`;
+    }
+    if (stmt.declaration) {
+      return stmt.declaration.kind === 'FunctionDeclaration'
+        ? this.emitFunctionDecl(stmt.declaration, false)
+        : this.emitStatement(stmt.declaration, false);
+    }
+    return `${pad}// export`;
+  }
+
+  private getDeclExportName(stmt: StatementNode): string | null {
+    switch (stmt.kind) {
+      case 'FunctionDeclaration':
+      case 'ClassDeclaration':
+      case 'StructDeclaration':
+      case 'EnumDeclaration':
+      case 'VarDeclaration':
+        return stmt.name;
+      default:
+        return null;
+    }
+  }
+
+  private getAllDeclExportNames(stmt: StatementNode): string[] {
+    if (stmt.kind === 'MultiVarDeclaration') {
+      return stmt.declarations.map((d) => d.name);
+    }
+    const single = this.getDeclExportName(stmt);
+    return single ? [single] : [];
+  }
+
+  private emitFunctionDecl(fn: FunctionDeclarationNode, forceExportPrefix = false): string {
     const pad = this.indent();
     this.pushRefScope();
     for (const p of fn.params) {
       this.setScopeRef(p.name, Boolean(p.typeAnnotation?.isReference));
     }
     const params = this.emitParams(fn.params);
-    const prefix = fn.isExported ? 'export ' : '';
+    const prefix = forceExportPrefix ? 'export ' : '';
     const blockCode = this.emitInlineBlock(fn.body, false);
     this.popRefScope();
     const needsAsync =

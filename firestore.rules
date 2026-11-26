@@ -1,0 +1,289 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidRelativeFilePath(p) {
+      return p is string
+        && p.size() >= 1
+        && p.size() <= 512
+        && !p.matches('^/.*')
+        && !p.matches('.*\\\\.*')
+        && !p.matches('(^|/)\\.\\.(/|$).*')
+        && !p.matches('.*//.*');
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'githubConnected',
+          'githubLogin',
+          'activeProjectId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'githubConnected',
+          'githubLogin',
+          'activeProjectId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 256
+        && data.photoURL is string && data.photoURL.size() <= 512
+        && data.githubConnected is bool
+        && data.githubLogin is string && data.githubLogin.size() <= 80
+        && data.activeProjectId is string && data.activeProjectId.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudProject(data, userId, projectId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'name',
+          'entryFile',
+          'activeFile',
+          'revision',
+          'contentHash',
+          'githubOwner',
+          'githubRepo',
+          'githubBranch',
+          'githubBaseSha',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'name',
+          'entryFile',
+          'activeFile',
+          'revision',
+          'contentHash',
+          'githubOwner',
+          'githubRepo',
+          'githubBranch',
+          'githubBaseSha',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == projectId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidRelativeFilePath(data.entryFile) && data.entryFile.size() <= 256
+        && isValidRelativeFilePath(data.activeFile) && data.activeFile.size() <= 256
+        && data.revision is int && data.revision >= 1
+        && data.contentHash is string && data.contentHash.size() >= 1 && data.contentHash.size() <= 128
+        && data.githubOwner is string && data.githubOwner.size() <= 100
+        && data.githubRepo is string && data.githubRepo.size() <= 120
+        && data.githubBranch is string && data.githubBranch.size() <= 120
+        && data.githubBaseSha is string && data.githubBaseSha.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectFile(data, userId, projectId, fileId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'projectId',
+          'path',
+          'content',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'projectId',
+          'path',
+          'content',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == fileId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidRelativeFilePath(data.path)
+        && data.content is string && data.content.size() <= 400000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function parentProjectExistsAndOwned(userId, projectId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId)/projects/$(projectId))
+        && getAfter(/databases/$(database)/documents/users/$(userId)/projects/$(projectId)).data.ownerId == request.auth.uid;
+    }
+
+    // Connection probe document
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Private User Profile (strictly owner-only PII isolation)
+    match /users/{userId}/private/profile {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && incoming().updatedAt == request.time
+        && (!incoming().keys().hasAny(['uid']) || (isValidId(incoming().uid) && incoming().uid == userId))
+        && (!incoming().keys().hasAny(['displayName']) || (incoming().displayName is string && incoming().displayName.size() <= 120))
+        && (!incoming().keys().hasAny(['email']) || (incoming().email is string && incoming().email.size() <= 256))
+        && (!incoming().keys().hasAny(['photoURL']) || (incoming().photoURL is string && incoming().photoURL.size() <= 512))
+        && (!incoming().keys().hasAny(['githubConnected']) || incoming().githubConnected is bool)
+        && (!incoming().keys().hasAny(['githubLogin']) || (incoming().githubLogin is string && incoming().githubLogin.size() <= 80))
+        && (!incoming().keys().hasAny(['activeProjectId']) || (incoming().activeProjectId is string && incoming().activeProjectId.size() <= 128))
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'photoURL',
+          'githubConnected',
+          'githubLogin',
+          'activeProjectId',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // User Cloud Projects
+    match /users/{userId}/projects/{projectId} {
+      allow get: if isValidId(userId) && isValidId(projectId) && isOwner(userId);
+      allow list: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId)
+        && isValidId(projectId)
+        && isOwner(userId)
+        && isValidCloudProject(incoming(), userId, projectId)
+        && incoming().revision == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(projectId)
+        && isOwner(userId)
+        && isValidCloudProject(incoming(), userId, projectId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().revision == existing().revision + 1
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'entryFile',
+            'activeFile',
+            'revision',
+            'contentHash',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'githubOwner',
+            'githubRepo',
+            'githubBranch',
+            'githubBaseSha',
+            'revision',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'entryFile',
+            'activeFile',
+            'revision',
+            'contentHash',
+            'githubOwner',
+            'githubRepo',
+            'githubBranch',
+            'githubBaseSha',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId) && isValidId(projectId) && isOwner(userId);
+
+      // Master-Gated Project Files Subcollection
+      match /files/{fileId} {
+        allow get: if isValidId(userId)
+          && isValidId(projectId)
+          && isValidId(fileId)
+          && isOwner(userId);
+        allow list: if isValidId(userId)
+          && isValidId(projectId)
+          && isOwner(userId);
+        allow create: if isValidId(userId)
+          && isValidId(projectId)
+          && isValidId(fileId)
+          && isOwner(userId)
+          && isValidProjectFile(incoming(), userId, projectId, fileId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentProjectExistsAndOwned(userId, projectId);
+        allow update: if isValidId(userId)
+          && isValidId(projectId)
+          && isValidId(fileId)
+          && isOwner(userId)
+          && isValidProjectFile(incoming(), userId, projectId, fileId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'path',
+            'content',
+            'updatedAt'
+          ])
+          && parentProjectExistsAndOwned(userId, projectId);
+        allow delete: if isValidId(userId)
+          && isValidId(projectId)
+          && isValidId(fileId)
+          && isOwner(userId);
+      }
+    }
+  }
+}

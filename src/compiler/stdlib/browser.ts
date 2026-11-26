@@ -174,10 +174,20 @@ export const BROWSER_STDLIB_SOURCE = `
       redirect: "error",
       referrerPolicy: "no-referrer"
     });
-    const contentType = res.headers?.get?.("content-type") || "";
+    const contentType = (res.headers?.get?.("content-type") || "").toLowerCase();
+    const rawText = await res.text();
     if (contentType.includes("application/json")) {
-      return await res.json();
+      const trimmed = rawText.trim();
+      if (!trimmed) return null;
+      if (trimmed.startsWith("<")) {
+        throw new Error("FetchError: Expected JSON response but received HTML/markup (HTTP " + res.status + ")");
+      }
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        throw new Error("FetchError: Server returned invalid JSON body (HTTP " + res.status + ")");
+      }
     }
-    return await res.text();
+    return rawText;
   };
 `;

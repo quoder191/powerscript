@@ -216,6 +216,10 @@ export class TypeChecker {
   }
 
   private registerTopLevelDeclaration(stmt: StatementNode): void {
+    if (stmt.kind === 'ExportDeclaration') {
+      if (stmt.declaration) this.registerTopLevelDeclaration(stmt.declaration);
+      return;
+    }
     if (stmt.kind === 'FunctionDeclaration') {
       this.functions.set(stmt.name, {
         name: stmt.name,
@@ -908,15 +912,31 @@ export class TypeChecker {
         this.checkExpression(stmt.expression);
         break;
 
-      case 'ImportStatement':
+      case 'ImportStatement': {
         if (stmt.defaultImport) {
-          this.declareVar(stmt.defaultImport, { inferred: 'module', mutable: false, isConst: true, isPointer: false });
+          this.declareVar(stmt.defaultImport, { inferred: 'any', mutable: false, isConst: true, isPointer: false });
+        }
+        if (stmt.namespaceImport) {
+          this.declareVar(stmt.namespaceImport, { inferred: 'module', mutable: false, isConst: true, isPointer: false });
         }
         if (stmt.alias) {
           this.declareVar(stmt.alias, { inferred: 'module', mutable: false, isConst: true, isPointer: false });
         }
-        for (const n of stmt.namedImports) {
+        const namedList = stmt.namedSpecifiers
+          ? stmt.namedSpecifiers.map((s) => s.local)
+          : stmt.namedImports;
+        for (const n of namedList) {
           this.declareVar(n, { inferred: 'any', mutable: false, isConst: false, isPointer: false });
+        }
+        break;
+      }
+
+      case 'ExportDeclaration':
+        if (stmt.declaration) {
+          this.checkStatement(stmt.declaration);
+        }
+        if (stmt.defaultExpression) {
+          this.checkExpression(stmt.defaultExpression);
         }
         break;
 

@@ -203,7 +203,11 @@ export class Transformer {
     this.isYourGuiProgram = this.detectYourGuiProgram(program);
 
     // Pre-register top-level type declarations for forward references & trait validation
-    for (const stmt of program.body) {
+    const preRegister = (stmt: StatementNode): void => {
+      if (stmt.kind === 'ExportDeclaration') {
+        if (stmt.declaration) preRegister(stmt.declaration);
+        return;
+      }
       if (stmt.kind === 'TraitDeclaration') {
         this.traits.set(stmt.name, stmt);
       } else if (stmt.kind === 'ClassDeclaration') {
@@ -223,6 +227,10 @@ export class Transformer {
           );
         }
       }
+    };
+
+    for (const stmt of program.body) {
+      preRegister(stmt);
     }
 
     const transformedBody = program.body.map((stmt) => this.transformStatement(stmt));
@@ -321,6 +329,16 @@ export class Transformer {
             column: stmt.column,
           });
         }
+        if (stmt.namespaceImport) {
+          this.declareSymbol({
+            name: stmt.namespaceImport,
+            kind: 'module',
+            mutable: false,
+            typeName: 'module',
+            line: stmt.line,
+            column: stmt.column,
+          });
+        }
         if (stmt.alias) {
           this.declareSymbol({
             name: stmt.alias,
@@ -331,7 +349,10 @@ export class Transformer {
             column: stmt.column,
           });
         }
-        for (const named of stmt.namedImports) {
+        const namedList = stmt.namedSpecifiers
+          ? stmt.namedSpecifiers.map((s) => s.local)
+          : stmt.namedImports;
+        for (const named of namedList) {
           this.declareSymbol({
             name: named,
             kind: 'variable',
@@ -342,6 +363,16 @@ export class Transformer {
           });
         }
         return stmt;
+      }
+
+      case 'ExportDeclaration': {
+        return {
+          ...stmt,
+          declaration: stmt.declaration ? this.transformStatement(stmt.declaration) : undefined,
+          defaultExpression: stmt.defaultExpression
+            ? this.transformExpression(stmt.defaultExpression)
+            : undefined,
+        };
       }
 
       case 'FunctionDeclaration':
@@ -1474,6 +1505,11 @@ export class Transformer {
           return visitExpr(stmt.expression);
         case 'ReturnStatement':
           return stmt.value ? visitExpr(stmt.value) : false;
+        case 'ExportDeclaration':
+          return (
+            (stmt.declaration ? visitStmt(stmt.declaration) : false) ||
+            (stmt.defaultExpression ? visitExpr(stmt.defaultExpression) : false)
+          );
         default:
           return false;
       }

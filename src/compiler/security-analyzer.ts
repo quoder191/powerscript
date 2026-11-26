@@ -481,6 +481,15 @@ export class SecurityAnalyzer {
             case "ContinueStatement":
                 break;
 
+            case "ExportDeclaration":
+                if (statement.declaration) {
+                    this.analyzeStatement(statement.declaration);
+                }
+                if (statement.defaultExpression) {
+                    this.analyzeExpression(statement.defaultExpression);
+                }
+                break;
+
             case "FunctionDeclaration":
                 this.analyzeCallableBody(statement.params, statement.body);
                 break;

@@ -12,6 +12,24 @@ import type {
   PartialCompilerSecurityPolicy,
   ExecutionResult,
 } from './src/compiler/index.ts';
+import {
+  buildGitHubLogoutCookieHeader,
+  buildGitHubSessionCookieHeader,
+  decryptGitHubSession,
+  encryptGitHubSession,
+  exchangeGitHubOAuthCode,
+  fetchGitHubProfile,
+  GITHUB_SESSION_COOKIE_NAME,
+  GitHubOAuthStateStore,
+  importGitHubRepository,
+  listGitHubBranches,
+  listGitHubRepos,
+  pushTranspiledFilesToGitHub,
+  readGitHubOAuthConfig,
+  resolveGitHubRedirectUri,
+  ServerWorkspaceStore,
+  type GitHubSessionData,
+} from './server/oauthSession.ts';
 
 let cachedCompilerPromise: Promise<typeof import('./src/compiler/index.ts')> | null = null;
 
@@ -1447,6 +1465,7 @@ export interface SandboxServerAppOptions {
   sessionTtlMs?: number;
   apiKey?: string;
   enforceIpBinding?: boolean;
+  workspaceDir?: string;
 }
 
 export function createSandboxServerApp(options: SandboxServerAppOptions = {}): Express {
@@ -1760,34 +1779,499 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
   };
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '160kb', strict: true }));
+  const workspaceAndGithubJson = express.json({ limit: '2mb', strict: true });
+  app.use('/api/workspace', workspaceAndGithubJson);
+  app.use('/api/github', workspaceAndGithubJson);
+  app.use(express.json({ limit: '256kb', strict: true }));
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
-      res.status(413).json({ error: 'Request payload exceeds 160KB limit.' });
+    const errObj = err && typeof err === 'object' ? (err as { type?: string; status?: number }) : null;
+    if (errObj?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Request payload exceeds size limit.' });
       return;
     }
-    if (err instanceof SyntaxError) {
+    if (err instanceof SyntaxError || errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
       res.status(400).json({ error: 'Invalid JSON request body.' });
       return;
     }
     next(err);
   });
 
+  const asyncRoute = (
+    handler: (req: Request, res: Response, next: NextFunction) => Promise<void>
+  ) => {
+    return (req: Request, res: Response, next: NextFunction): void => {
+      Promise.resolve(handler(req, res, next)).catch(next);
+    };
+  };
+
   app.use((req, res, next) => {
+    const isOAuthCallback =
+      req.path === '/api/auth/github/callback' || req.path === '/api/auth/github/callback/';
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    if (isOAuthCallback) {
+      res.setHeader('Cross-Origin-Opener-Policy', 'unsafe-none');
+    } else {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    }
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), usb=()');
     if (req.path.startsWith('/api/')) {
-      res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      if (!isOAuthCallback) {
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      }
     }
     next();
   });
+
+  const githubOAuthStates = new GitHubOAuthStateStore(sessionSecret);
+  const workspaceStore = new ServerWorkspaceStore(options.workspaceDir);
+  const oauthRateLimiter = new SlidingWindowRateLimiter(RATE_WINDOW_MS, 40);
+
+  const isCookieHttps = (req: Request, trustedProxyUsed: boolean): boolean => {
+    const appUrlHttps = (readNormalizedEnvVar(process.env.APP_URL) || '')
+      .toLowerCase()
+      .startsWith('https://');
+    return (
+      req.secure ||
+      appUrlHttps ||
+      (trustedProxyUsed && req.headers['x-forwarded-proto'] === 'https')
+    );
+  };
+
+  const getAuthenticatedGitHubSession = (req: Request): GitHubSessionData | null => {
+    const rawCookie = parseCookieValue(req.headers.cookie, GITHUB_SESSION_COOKIE_NAME);
+    return decryptGitHubSession(rawCookie, sessionSecret);
+  };
+
+  const requireGitHubSession = (
+    req: Request,
+    res: Response,
+    requireSameOrigin = false
+  ): { session: GitHubSessionData; client: ClientAddressResolution } | null => {
+    const resolvedClient = resolveProxyOrReject(req, res);
+    if (!resolvedClient) return null;
+
+    if (requireSameOrigin) {
+      const originCheck = isSameOriginHeaderValid(req, resolvedClient.trustedProxyUsed);
+      if (!originCheck.ok) {
+        res.status(403).json({ error: originCheck.reason });
+        return null;
+      }
+    }
+
+    const session = getAuthenticatedGitHubSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized: Please sign in with GitHub first.' });
+      return null;
+    }
+
+    return { session, client: resolvedClient };
+  };
+
+  app.get('/api/auth/providers', (_req: Request, res: Response) => {
+    const gh = readGitHubOAuthConfig();
+    res.json({
+      googleEnabled: true,
+      githubConfigured: gh.configured,
+      githubScopes: ['read:user', 'repo'],
+    });
+  });
+
+  app.get('/api/auth/github/url', (req: Request, res: Response) => {
+    const resolvedClient = resolveProxyOrReject(req, res);
+    if (!resolvedClient) return;
+
+    const rate = oauthRateLimiter.consume(resolvedClient.clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: 'Rate limit exceeded for GitHub OAuth initiation.' });
+      return;
+    }
+
+    const gh = readGitHubOAuthConfig();
+    if (!gh.configured) {
+      res.status(503).json({
+        error:
+          'GitHub OAuth is not configured on the server (set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET). Google sign-in remains active independently.',
+      });
+      return;
+    }
+
+    const isHttps = isCookieHttps(req, resolvedClient.trustedProxyUsed);
+    const redirectUri = resolveGitHubRedirectUri(req.headers.host, isHttps);
+    const state = githubOAuthStates.issue(redirectUri);
+
+    const params = new URLSearchParams({
+      client_id: gh.clientId,
+      redirect_uri: redirectUri,
+      scope: 'read:user repo',
+      state,
+      allow_signup: 'true',
+    });
+
+    res.json({
+      url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+      redirectUri,
+    });
+  });
+
+  app.get(
+    ['/api/auth/github/callback', '/api/auth/github/callback/'],
+    asyncRoute(async (req: Request, res: Response) => {
+    const resolvedClient = resolveProxyOrReject(req, res);
+    if (!resolvedClient) return;
+
+    const nonce = randomBytes(16).toString('base64');
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'`
+    );
+
+    const renderPopupResult = (payload: Record<string, unknown>, statusCode = 200) => {
+      const jsonSafe = JSON.stringify(payload).replace(/</g, '\\u003c');
+      const ok = payload.type === 'OAUTH_AUTH_SUCCESS';
+      res.status(statusCode).type('html').send(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>GitHub Sign-In</title></head>
+<body style="font-family:system-ui,sans-serif;background:#09090b;color:#f4f4f5;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+  <div style="text-align:center;max-width:360px;padding:24px">
+    <p style="font-size:15px;margin:0 0 8px">${ok ? 'GitHub authentication complete.' : 'GitHub sign-in failed.'}</p>
+    <p style="font-size:12px;color:#a1a1aa;margin:0">${ok ? 'Closing window...' : 'You may close this window and retry.'}</p>
+  </div>
+  <script nonce="${nonce}">
+    try {
+      if (window.opener) {
+        window.opener.postMessage(${jsonSafe}, '*');
+      }
+    } catch (e) {}
+    setTimeout(function () { window.close(); }, 150);
+  </script>
+</body>
+</html>`);
+    };
+
+    if (typeof req.query.error === 'string' && req.query.error) {
+      renderPopupResult(
+        {
+          type: 'OAUTH_AUTH_ERROR',
+          provider: 'github',
+          error: String(req.query.error_description || req.query.error),
+        },
+        400
+      );
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const stateCheck = githubOAuthStates.consume(state);
+    if (!stateCheck.valid) {
+      renderPopupResult({ type: 'OAUTH_AUTH_ERROR', provider: 'github', error: stateCheck.reason }, 400);
+      return;
+    }
+    if (!code) {
+      renderPopupResult({ type: 'OAUTH_AUTH_ERROR', provider: 'github', error: 'Missing authorization code.' }, 400);
+      return;
+    }
+
+    const gh = readGitHubOAuthConfig();
+    if (!gh.configured) {
+      renderPopupResult(
+        { type: 'OAUTH_AUTH_ERROR', provider: 'github', error: 'GitHub OAuth not configured on server.' },
+        503
+      );
+      return;
+    }
+
+    try {
+      const tokenResult = await exchangeGitHubOAuthCode(
+        gh.clientId,
+        gh.clientSecret,
+        code,
+        stateCheck.redirectUri
+      );
+      const user = await fetchGitHubProfile(tokenResult.accessToken);
+      const now = Date.now();
+      const sealed = encryptGitHubSession(
+        {
+          accessToken: tokenResult.accessToken,
+          scope: tokenResult.scope,
+          user,
+          iat: now,
+          exp: now + 24 * 60 * 60 * 1000,
+        },
+        sessionSecret
+      );
+
+      const isHttps = isCookieHttps(req, resolvedClient.trustedProxyUsed);
+      res.setHeader('Set-Cookie', buildGitHubSessionCookieHeader(sealed, isHttps));
+      renderPopupResult({ type: 'OAUTH_AUTH_SUCCESS', provider: 'github', user }, 200);
+    } catch (err) {
+      renderPopupResult(
+        {
+          type: 'OAUTH_AUTH_ERROR',
+          provider: 'github',
+          error: err instanceof Error ? err.message : 'GitHub authentication exchange failed.',
+        },
+        502
+      );
+    }
+  })
+  );
+
+  app.get('/api/auth/github', (_req: Request, res: Response) => {
+    const gh = readGitHubOAuthConfig();
+    res.json({
+      service: 'GitHub OAuth',
+      configured: gh.configured,
+      endpoints: {
+        url: '/api/auth/github/url',
+        me: '/api/auth/github/me',
+        logout: '/api/auth/github/logout',
+        callback: '/api/auth/github/callback',
+      },
+    });
+  });
+
+  app.get('/api/auth/github/login', (req: Request, res: Response) => {
+    req.url = '/api/auth/github/url';
+    app._router.handle(req, res);
+  });
+
+  app.all('/api/auth/github/me', (req: Request, res: Response) => {
+    const session = getAuthenticatedGitHubSession(req);
+    if (!session) {
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      user: session.user,
+      scope: session.scope,
+      expiresAt: session.exp,
+    });
+  });
+
+  app.all('/api/auth/github/logout', (req: Request, res: Response) => {
+    const resolvedClient = resolveProxyOrReject(req, res);
+    if (!resolvedClient) return;
+    const originCheck = isSameOriginHeaderValid(req, resolvedClient.trustedProxyUsed);
+    if (!originCheck.ok) {
+      res.status(403).json({ error: originCheck.reason });
+      return;
+    }
+    const isHttps = isCookieHttps(req, resolvedClient.trustedProxyUsed);
+    res.setHeader('Set-Cookie', buildGitHubLogoutCookieHeader(isHttps));
+    res.json({ ok: true });
+  });
+
+  // GitHub-authenticated cloud workspace persistence & cross-device recovery
+  app.get('/api/workspace/projects', (req: Request, res: Response) => {
+    const ctx = requireGitHubSession(req, res, false);
+    if (!ctx) return;
+    const projects = workspaceStore.listProjects(ctx.session.user.id);
+    res.json({ projects });
+  });
+
+  app.post('/api/workspace/projects', (req: Request, res: Response) => {
+    const ctx = requireGitHubSession(req, res, true);
+    if (!ctx) return;
+    const body = req.body as {
+      id?: unknown;
+      name?: unknown;
+      entryFile?: unknown;
+      activeFile?: unknown;
+      expectedRevision?: unknown;
+      files?: unknown;
+      githubRepo?: unknown;
+    } | null;
+
+    if (
+      !isPlainObject(body) ||
+      typeof body.id !== 'string' ||
+      !isPlainObject(body.files)
+    ) {
+      res.status(400).json({ error: 'Invalid project payload: "id" and "files" are required.' });
+      return;
+    }
+
+    try {
+      const result = workspaceStore.saveProject(ctx.session.user.id, {
+        id: body.id,
+        name: typeof body.name === 'string' ? body.name : 'Untitled Project',
+        entryFile: typeof body.entryFile === 'string' ? body.entryFile : 'main.ejs',
+        activeFile: typeof body.activeFile === 'string' ? body.activeFile : 'main.ejs',
+        expectedRevision:
+          typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined,
+        files: body.files as Record<string, { content: string; language?: string; updatedAt?: number }>,
+        githubRepo: isPlainObject(body.githubRepo)
+          ? (body.githubRepo as { owner: string; repo: string; branch: string; baseSha?: string })
+          : undefined,
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({
+          ok: false,
+          conflict: result.conflict,
+          currentProject: result.currentProject,
+          error: result.error,
+        });
+        return;
+      }
+
+      res.json({ ok: true, project: result.project });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save workspace.' });
+    }
+  });
+
+  app.delete('/api/workspace/projects/:projectId', (req: Request, res: Response) => {
+    const ctx = requireGitHubSession(req, res, true);
+    if (!ctx) return;
+    try {
+      const deleted = workspaceStore.deleteProject(ctx.session.user.id, String(req.params.projectId || ''));
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid projectId.' });
+    }
+  });
+
+  // GitHub Repository List / Branches / Import / Push Transpiled JS
+  app.get('/api/github/repos', asyncRoute(async (req: Request, res: Response) => {
+    const ctx = requireGitHubSession(req, res, false);
+    if (!ctx) return;
+    const page = Number(req.query.page ?? 1) || 1;
+    try {
+      const repos = await listGitHubRepos(ctx.session.accessToken, page);
+      res.json({ repos });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load GitHub repositories.' });
+    }
+  }));
+
+  app.get('/api/github/branches', asyncRoute(async (req: Request, res: Response) => {
+    const ctx = requireGitHubSession(req, res, false);
+    if (!ctx) return;
+    const owner = typeof req.query.owner === 'string' ? req.query.owner : '';
+    const repo = typeof req.query.repo === 'string' ? req.query.repo : '';
+    try {
+      const branches = await listGitHubBranches(ctx.session.accessToken, owner, repo);
+      res.json({ branches });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to load branches.' });
+    }
+  }));
+
+  app.post('/api/github/import', asyncRoute(async (req: Request, res: Response) => {
+    const ctx = requireGitHubSession(req, res, true);
+    if (!ctx) return;
+    const body = req.body as { owner?: unknown; repo?: unknown; branch?: unknown } | null;
+    if (!isPlainObject(body) || typeof body.owner !== 'string' || typeof body.repo !== 'string') {
+      res.status(400).json({ error: 'owner and repo are required.' });
+      return;
+    }
+    const branch = typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : 'main';
+    try {
+      const imported = await importGitHubRepository(
+        ctx.session.accessToken,
+        body.owner,
+        body.repo,
+        branch
+      );
+      res.json(imported);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'GitHub repository import failed.' });
+    }
+  }));
+
+  app.post('/api/github/push', asyncRoute(async (req: Request, res: Response) => {
+    const ctx = requireGitHubSession(req, res, true);
+    if (!ctx) return;
+    const body = req.body as {
+      owner?: unknown;
+      repo?: unknown;
+      branch?: unknown;
+      baseSha?: unknown;
+      commitMessage?: unknown;
+      files?: unknown;
+      entryPath?: unknown;
+      includeSources?: unknown;
+    } | null;
+
+    if (
+      !isPlainObject(body) ||
+      typeof body.owner !== 'string' ||
+      typeof body.repo !== 'string' ||
+      typeof body.branch !== 'string' ||
+      !isPlainObject(body.files) ||
+      typeof body.entryPath !== 'string'
+    ) {
+      res.status(400).json({
+        error: 'owner, repo, branch, entryPath, and files are required.',
+      });
+      return;
+    }
+
+    const rawFiles: Record<string, string> = {};
+    const { compileProject, validateVirtualPath } = await getCompilerModule();
+    for (const [k, v] of Object.entries(body.files)) {
+      const pCheck = validateVirtualPath(k);
+      if (!pCheck.ok) {
+        res.status(400).json({ error: pCheck.error });
+        return;
+      }
+      if (typeof v !== 'string') {
+        res.status(400).json({ error: `File '${k}' content must be a string.` });
+        return;
+      }
+      rawFiles[pCheck.path] = v;
+    }
+
+    const compiled = compileProject(rawFiles, body.entryPath, { optimize: false });
+    if (!compiled.success || !compiled.securityVerdict.approved) {
+      res.status(403).json({
+        ok: false,
+        blocked: true,
+        error: compiled.securityVerdict.blockedReasons[0] || 'Compilation failed; push aborted.',
+        diagnostics: compiled.diagnostics,
+      });
+      return;
+    }
+
+    const filesToPush: Record<string, string> = { ...compiled.compiledFiles };
+    if (body.includeSources === true) {
+      for (const [k, v] of Object.entries(rawFiles)) {
+        if (!Object.prototype.hasOwnProperty.call(filesToPush, k)) {
+          filesToPush[k] = v;
+        }
+      }
+    }
+
+    try {
+      const pushOutcome = await pushTranspiledFilesToGitHub(ctx.session.accessToken, {
+        owner: body.owner,
+        repo: body.repo,
+        branch: body.branch,
+        baseSha: typeof body.baseSha === 'string' ? body.baseSha : undefined,
+        commitMessage:
+          typeof body.commitMessage === 'string'
+            ? body.commitMessage
+            : 'chore: push transpiled EasyJS JavaScript build',
+        files: filesToPush,
+      });
+      res.status(pushOutcome.status).json(pushOutcome);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to push transpiled files to GitHub.',
+      });
+    }
+  }));
 
   app.get('/api/auth/session', (req: Request, res: Response) => {
     const resolvedClient = resolveProxyOrReject(req, res);
@@ -1968,7 +2452,55 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
     });
   });
 
-  app.post('/api/compile', enforceCsrfAuthAndReplay('compile'), async (req: Request, res: Response) => {
+  const validateMultiFileProjectBody = async (
+    body: Record<string, unknown>,
+    res: Response
+  ): Promise<{ files: Record<string, string>; entryPath: string } | null> => {
+    const rawFiles = body.files;
+    if (!isPlainObject(rawFiles)) {
+      res.status(400).json({ error: 'Invalid request: "files" must be a non-empty object.' });
+      return null;
+    }
+    const entries = Object.entries(rawFiles);
+    if (entries.length === 0 || entries.length > 64) {
+      res.status(400).json({ error: 'Invalid request: "files" must contain 1 to 64 files.' });
+      return null;
+    }
+    const entryPath = typeof body.entryPath === 'string' && body.entryPath.trim() ? body.entryPath.trim() : '';
+    if (!entryPath) {
+      res.status(400).json({ error: 'Invalid request: "entryPath" is required for multi-file execution.' });
+      return null;
+    }
+
+    const { validateVirtualPath } = await getCompilerModule();
+    const cleanFiles: Record<string, string> = {};
+    let totalChars = 0;
+    for (const [k, v] of entries) {
+      const check = validateVirtualPath(k);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return null;
+      }
+      if (typeof v !== 'string') {
+        res.status(400).json({ error: `Invalid request: file '${k}' must be a string.` });
+        return null;
+      }
+      totalChars += v.length;
+      if (totalChars > 220_000) {
+        res.status(413).json({ error: 'Multi-file project source exceeds 220,000 character sandbox limit.' });
+        return null;
+      }
+      cleanFiles[check.path] = v;
+    }
+    const entryCheck = validateVirtualPath(entryPath);
+    if (!entryCheck.ok || !Object.prototype.hasOwnProperty.call(cleanFiles, entryCheck.path)) {
+      res.status(400).json({ error: `Invalid entryPath '${entryPath}'.` });
+      return null;
+    }
+    return { files: cleanFiles, entryPath: entryCheck.path };
+  };
+
+  app.post('/api/compile', enforceCsrfAuthAndReplay('compile'), asyncRoute(async (req: Request, res: Response) => {
     const clientAddr = (res.locals as { clientAddr: ClientAddressResolution }).clientAddr;
     const rate = compileLimiter.consume(clientAddr.clientIp);
     if (!rate.allowed) {
@@ -1981,13 +2513,15 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
 
     const body = req.body as {
       source?: unknown;
+      files?: unknown;
+      entryPath?: unknown;
       interactiveAsync?: unknown;
       optimize?: unknown;
       securityPolicy?: unknown;
     } | null;
 
-    if (!isPlainObject(body) || typeof body.source !== 'string') {
-      res.status(400).json({ error: 'Invalid request: "source" must be a string.' });
+    if (!isPlainObject(body)) {
+      res.status(400).json({ error: 'Invalid request body.' });
       return;
     }
     if (body.interactiveAsync !== undefined && typeof body.interactiveAsync !== 'boolean') {
@@ -2000,6 +2534,48 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
     }
     if (body.securityPolicy !== undefined && !isPlainObject(body.securityPolicy)) {
       res.status(400).json({ error: 'Invalid request: "securityPolicy" must be an object.' });
+      return;
+    }
+
+    const { compileEasyJS, compileProject, DEFAULT_NETWORK_SECURITY_POLICY } = await getCompilerModule();
+    const safePolicy = sanitizeServerSecurityPolicy(
+      body.securityPolicy as PartialCompilerSecurityPolicy | undefined,
+      DEFAULT_NETWORK_SECURITY_POLICY.blockedHeaders
+    );
+
+    if (body.files !== undefined) {
+      const multi = await validateMultiFileProjectBody(body, res);
+      if (!multi) return;
+      try {
+        const compiled = compileProject(multi.files, multi.entryPath, {
+          interactiveAsync: Boolean(body.interactiveAsync ?? true),
+          optimize: body.optimize === false ? false : undefined,
+          securityPolicy: safePolicy,
+        });
+        res.status(compiled.securityVerdict.approved ? 200 : 403).json({
+          success: compiled.success,
+          blocked: !compiled.securityVerdict.approved,
+          code: compiled.bundledCode,
+          compiledFiles: compiled.compiledFiles,
+          bundledCode: compiled.bundledCode,
+          diagnostics: compiled.diagnostics,
+          securityVerdict: compiled.securityVerdict,
+          moduleGraph: compiled.moduleGraph,
+          circularDependencies: compiled.circularDependencies,
+          timings: compiled.timings,
+        });
+      } catch (err) {
+        res.status(400).json({
+          success: false,
+          blocked: true,
+          error: err instanceof Error ? err.message : 'Project compilation failed.',
+        });
+      }
+      return;
+    }
+
+    if (typeof body.source !== 'string') {
+      res.status(400).json({ error: 'Invalid request: "source" must be a string.' });
       return;
     }
     if (body.source.length > MAX_SOURCE_CHARS) {
@@ -2015,11 +2591,6 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
       return;
     }
 
-    const { compileEasyJS, DEFAULT_NETWORK_SECURITY_POLICY } = await getCompilerModule();
-    const safePolicy = sanitizeServerSecurityPolicy(
-      body.securityPolicy as PartialCompilerSecurityPolicy | undefined,
-      DEFAULT_NETWORK_SECURITY_POLICY.blockedHeaders
-    );
     let compiled;
     try {
       compiled = compileEasyJS(body.source, {
@@ -2051,9 +2622,9 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
       incremental: compiled.incremental,
       timings: compiled.timings,
     });
-  });
+  }));
 
-  app.post('/api/execute', enforceCsrfAuthAndReplay('execute'), async (req: Request, res: Response) => {
+  app.post('/api/execute', enforceCsrfAuthAndReplay('execute'), asyncRoute(async (req: Request, res: Response) => {
     const clientAddr = (res.locals as { clientAddr: ClientAddressResolution }).clientAddr;
     const rate = executeLimiter.consume(clientAddr.clientIp);
     if (!rate.allowed) {
@@ -2078,12 +2649,14 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
 
     const body = req.body as {
       source?: unknown;
+      files?: unknown;
+      entryPath?: unknown;
       stdin?: unknown;
       securityPolicy?: unknown;
     } | null;
 
-    if (!isPlainObject(body) || typeof body.source !== 'string') {
-      res.status(400).json({ error: 'Invalid request: "source" must be a string.' });
+    if (!isPlainObject(body)) {
+      res.status(400).json({ error: 'Invalid request body.' });
       return;
     }
     if (body.securityPolicy !== undefined && !isPlainObject(body.securityPolicy)) {
@@ -2112,66 +2685,134 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
       }
     }
 
-    if (body.source.length > MAX_SOURCE_CHARS) {
-      res.status(413).json({
-        error: `Source code exceeds maximum size limit (${MAX_SOURCE_CHARS} characters).`,
-      });
-      return;
-    }
-    if (body.source.split('\n').length > MAX_SOURCE_LINES) {
-      res.status(413).json({
-        error: `Source code exceeds maximum line limit (${MAX_SOURCE_LINES} lines).`,
-      });
-      return;
-    }
-
     const stdin = sanitizeStdinArray(body.stdin);
-    const { compileEasyJS, DEFAULT_NETWORK_SECURITY_POLICY } = await getCompilerModule();
+    const { compileEasyJS, compileProject, DEFAULT_NETWORK_SECURITY_POLICY } = await getCompilerModule();
     const safePolicy = sanitizeServerSecurityPolicy(
       body.securityPolicy as PartialCompilerSecurityPolicy | undefined,
       DEFAULT_NETWORK_SECURITY_POLICY.blockedHeaders
     );
 
-    let compiled;
-    try {
-      compiled = compileEasyJS(body.source, {
-        interactiveAsync: true,
-        securityPolicy: safePolicy,
-      });
-    } catch (err) {
-      res.status(400).json({
-        success: false,
-        blocked: true,
-        error: err instanceof Error ? err.message : 'Compilation failed due to resource budget limit.',
-      });
-      return;
-    }
+    let executableCode = '';
+    let compiledPayload: Record<string, unknown> = {};
 
-    if (
-      !compiled.success ||
-      !compiled.securityVerdict.approved ||
-      !compiled.securityVerdict.analysisComplete ||
-      !compiled.code
-    ) {
-      res.status(403).json({
-        success: false,
-        blocked: true,
+    if (body.files !== undefined) {
+      const multi = await validateMultiFileProjectBody(body, res);
+      if (!multi) return;
+      try {
+        const compiled = compileProject(multi.files, multi.entryPath, {
+          interactiveAsync: true,
+          securityPolicy: safePolicy,
+        });
+        if (
+          !compiled.success ||
+          !compiled.securityVerdict.approved ||
+          !compiled.securityVerdict.analysisComplete ||
+          !compiled.bundledCode
+        ) {
+          res.status(403).json({
+            success: false,
+            blocked: true,
+            diagnostics: compiled.diagnostics,
+            securityVerdict: compiled.securityVerdict,
+            timings: compiled.timings,
+            execution: {
+              logs: [],
+              pointerEvents: [],
+              durationMs: 0,
+              error:
+                compiled.securityVerdict.blockedReasons[0] ??
+                'SecurityError: Project compilation and security analysis failed (fail-closed rejection).',
+            } satisfies ExecutionResult,
+          });
+          return;
+        }
+        executableCode = compiled.bundledCode;
+        compiledPayload = {
+          diagnostics: compiled.diagnostics,
+          securityVerdict: compiled.securityVerdict,
+          compiledFiles: compiled.compiledFiles,
+          timings: compiled.timings,
+        };
+      } catch (err) {
+        res.status(400).json({
+          success: false,
+          blocked: true,
+          error: err instanceof Error ? err.message : 'Project compilation failed.',
+        });
+        return;
+      }
+    } else {
+      if (typeof body.source !== 'string') {
+        res.status(400).json({ error: 'Invalid request: "source" must be a string.' });
+        return;
+      }
+      if (body.source.length > MAX_SOURCE_CHARS) {
+        res.status(413).json({
+          error: `Source code exceeds maximum size limit (${MAX_SOURCE_CHARS} characters).`,
+        });
+        return;
+      }
+      if (body.source.split('\n').length > MAX_SOURCE_LINES) {
+        res.status(413).json({
+          error: `Source code exceeds maximum line limit (${MAX_SOURCE_LINES} lines).`,
+        });
+        return;
+      }
+
+      let compiled;
+      try {
+        compiled = compileEasyJS(body.source, {
+          interactiveAsync: true,
+          securityPolicy: safePolicy,
+        });
+      } catch (err) {
+        res.status(400).json({
+          success: false,
+          blocked: true,
+          error: err instanceof Error ? err.message : 'Compilation failed due to resource budget limit.',
+        });
+        return;
+      }
+
+      if (
+        !compiled.success ||
+        !compiled.securityVerdict.approved ||
+        !compiled.securityVerdict.analysisComplete ||
+        !compiled.code
+      ) {
+        res.status(403).json({
+          success: false,
+          blocked: true,
+          diagnostics: compiled.diagnostics,
+          securityVerdict: compiled.securityVerdict,
+          security: compiled.security,
+          symbols: compiled.symbols,
+          pointers: compiled.pointers,
+          timings: compiled.timings,
+          execution: {
+            logs: [],
+            pointerEvents: [],
+            durationMs: 0,
+            error:
+              compiled.securityVerdict.blockedReasons[0] ??
+              'SecurityError: Compilation and security analysis failed (fail-closed rejection).',
+          } satisfies ExecutionResult,
+        });
+        return;
+      }
+      executableCode = compiled.code;
+      compiledPayload = {
         diagnostics: compiled.diagnostics,
         securityVerdict: compiled.securityVerdict,
         security: compiled.security,
         symbols: compiled.symbols,
         pointers: compiled.pointers,
+        asyncFunctions: compiled.asyncFunctions,
+        topLevelAsync: compiled.topLevelAsync,
+        optimization: compiled.optimization,
+        incremental: compiled.incremental,
         timings: compiled.timings,
-        execution: {
-          logs: [],
-          pointerEvents: [],
-          durationMs: 0,
-          error:
-            compiled.securityVerdict.blockedReasons[0] ??
-            'SecurityError: Compilation and security analysis failed (fail-closed rejection).',
-        } satisfies ExecutionResult,
-      });
-      return;
+      };
     }
 
     const abortController = new AbortController();
@@ -2184,7 +2825,7 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
 
     try {
       const outcome = await executeCompiledInWorker(
-        compiled.code,
+        executableCode,
         stdin,
         safePolicy,
         abortController.signal,
@@ -2198,16 +2839,7 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
         blocked: false,
         killedByTimeout: outcome.killedByTimeout,
         osSandboxEnforced: outcome.osSandboxEnforced,
-        diagnostics: compiled.diagnostics,
-        securityVerdict: compiled.securityVerdict,
-        security: compiled.security,
-        symbols: compiled.symbols,
-        pointers: compiled.pointers,
-        asyncFunctions: compiled.asyncFunctions,
-        topLevelAsync: compiled.topLevelAsync,
-        optimization: compiled.optimization,
-        incremental: compiled.incremental,
-        timings: compiled.timings,
+        ...compiledPayload,
         execution: outcome.execution,
       });
     } catch (err) {
@@ -2231,12 +2863,25 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
     } finally {
       res.removeListener('close', onAbortCleanup);
     }
+  }));
+
+  // Guarantee unmatched /api/* endpoints always return JSON 404 instead of falling through to SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({
+      ok: false,
+      success: false,
+      error: 'API endpoint not found.',
+    });
   });
 
   // Safe error boundary (never expose secrets or stack traces to callers)
-  app.use((_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (!res.headersSent) {
-      res.status(500).json({
+      const status =
+        err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      res.status(status >= 400 && status < 600 ? status : 500).json({
         success: false,
         error: 'Internal sandbox server error.',
       });
@@ -2261,10 +2906,14 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else if (existsSync(DIST_DIR)) {
     app.use(express.static(DIST_DIR));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ ok: false, success: false, error: 'API endpoint not found.' });
+        return;
+      }
       res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; child-src 'self' blob: data:; frame-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+        "default-src 'self'; script-src 'self' https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://*.googleusercontent.com https://avatars.githubusercontent.com; child-src 'self' blob: data:; frame-src 'self' blob: data: https://*.firebaseapp.com https://accounts.google.com; connect-src 'self' https://*.googleapis.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com wss://*.firebaseio.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
       );
       res.sendFile(path.join(DIST_DIR, 'index.html'));
     });

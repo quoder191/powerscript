@@ -39,6 +39,7 @@ export type StatementNode =
   | EnumDeclarationNode
   | TraitDeclarationNode
   | ImportStatementNode
+  | ExportDeclarationNode
   | BlockStatementNode
   | IfStatementNode
   | ForInStatementNode
@@ -70,12 +71,19 @@ export interface VarDeclarationNode extends SourcePosition {
   name: string;
   typeAnnotation?: TypeAnnotationNode;
   initializer?: ExpressionNode;
+  isExported?: boolean;
 }
 
 export interface MultiVarDeclarationNode extends SourcePosition {
   kind: 'MultiVarDeclaration';
   mutable: boolean;
   declarations: VarDeclarationNode[];
+  isExported?: boolean;
+}
+
+export interface ImportNamedSpecifier {
+  imported: string;
+  local: string;
 }
 
 export interface ImportStatementNode extends SourcePosition {
@@ -83,7 +91,26 @@ export interface ImportStatementNode extends SourcePosition {
   modulePath: string;
   defaultImport?: string;
   namedImports: string[];
+  namedSpecifiers?: ImportNamedSpecifier[];
+  namespaceImport?: string;
   alias?: string;
+  sideEffectOnly?: boolean;
+}
+
+export interface ExportSpecifier {
+  local: string;
+  exported: string;
+}
+
+export interface ExportDeclarationNode extends SourcePosition {
+  kind: 'ExportDeclaration';
+  declaration?: StatementNode;
+  specifiers?: ExportSpecifier[];
+  source?: string;
+  isDefault?: boolean;
+  defaultExpression?: ExpressionNode;
+  exportAll?: boolean;
+  exportAllAlias?: string;
 }
 
 export interface FunctionDeclarationNode extends SourcePosition {
@@ -125,6 +152,7 @@ export interface ClassDeclarationNode extends SourcePosition {
   traits: string[];
   fields: ClassFieldNode[];
   methods: ClassMethodNode[];
+  isExported?: boolean;
 }
 
 export interface StructFieldNode extends SourcePosition {
@@ -140,6 +168,7 @@ export interface StructDeclarationNode extends SourcePosition {
   genericParams?: string[];
   fields: StructFieldNode[];
   methods: ClassMethodNode[];
+  isExported?: boolean;
 }
 
 export interface EnumVariantNode extends SourcePosition {
@@ -152,6 +181,7 @@ export interface EnumDeclarationNode extends SourcePosition {
   kind: 'EnumDeclaration';
   name: string;
   variants: EnumVariantNode[];
+  isExported?: boolean;
 }
 
 export interface TraitMethodSignatureNode extends SourcePosition {
@@ -166,6 +196,7 @@ export interface TraitDeclarationNode extends SourcePosition {
   name: string;
   genericParams?: string[];
   methods: TraitMethodSignatureNode[];
+  isExported?: boolean;
 }
 
 export interface BlockStatementNode extends SourcePosition {

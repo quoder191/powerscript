@@ -1,0 +1,245 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile metadata for cloud workspace settings (never stores OAuth secrets or raw tokens).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user ID matching the document owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email address.",
+          "minLength": 0,
+          "maxLength": 256
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional user avatar URL.",
+          "minLength": 0,
+          "maxLength": 512
+        },
+        "githubConnected": {
+          "type": "boolean",
+          "description": "Whether the user has an active GitHub OAuth connection."
+        },
+        "githubLogin": {
+          "type": "string",
+          "description": "Connected GitHub username (non-secret metadata).",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "activeProjectId": {
+          "type": "string",
+          "description": "Last active workspace project ID for cross-device recovery.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "githubConnected",
+        "githubLogin",
+        "activeProjectId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudProject": {
+      "title": "CloudProject",
+      "description": "User cloud workspace project metadata, revision counter for conflict detection, and optional GitHub repository link.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Project document identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Project display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "entryFile": {
+          "type": "string",
+          "description": "Relative path to the project entry file.",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "activeFile": {
+          "type": "string",
+          "description": "Last active file path in editor for session recovery.",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "revision": {
+          "type": "integer",
+          "description": "Monotonic project revision number for optimistic conflict detection."
+        },
+        "contentHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of project file tree for sync verification.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "githubOwner": {
+          "type": "string",
+          "description": "Linked GitHub repository owner or empty string.",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "githubRepo": {
+          "type": "string",
+          "description": "Linked GitHub repository name or empty string.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "githubBranch": {
+          "type": "string",
+          "description": "Linked GitHub branch or empty string.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "githubBaseSha": {
+          "type": "string",
+          "description": "Last synced GitHub commit SHA for push conflict detection.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "entryFile",
+        "activeFile",
+        "revision",
+        "contentHash",
+        "githubOwner",
+        "githubRepo",
+        "githubBranch",
+        "githubBaseSha",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectFile": {
+      "title": "ProjectFile",
+      "description": "Individual source file inside a cloud workspace project, supporting nested folder paths.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Deterministic file document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Parent project ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "path": {
+          "type": "string",
+          "description": "Normalized relative file path including nested folders (e.g. src/components/nodes/main.js).",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "content": {
+          "type": "string",
+          "description": "File source contents.",
+          "minLength": 0,
+          "maxLength": 400000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "projectId",
+        "path",
+        "content",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/profile": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and active project recovery pointer."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/CloudProject" },
+      "description": "Cloud workspace projects owned by a specific user."
+    },
+    "/users/{userId}/projects/{projectId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/ProjectFile" },
+      "description": "Nested source files belonging to a specific user project."
+    }
+  }
+}

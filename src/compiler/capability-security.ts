@@ -23,6 +23,7 @@ import {
   type CompilerSecurityPolicy,
   type PartialCompilerSecurityPolicy,
 } from './security-policy.ts';
+import { resolveRelativeVirtualPath } from './module-fs.ts';
 
 const MAX_CAPABILITY_DEPTH = 200;
 const MAX_CAPABILITY_NODES = 25000;
@@ -127,6 +128,7 @@ export interface CapabilitySecurityResult {
 export class CapabilitySecurityManager {
   private readonly policy: CompilerSecurityPolicy;
   private readonly networkManager: NetworkPolicyManager;
+  private readonly currentFilePath: string;
   private readonly diagnostics: SecurityDiagnostic[] = [];
   private readonly scopes: Array<Set<string>> = [];
   private readonly staticStringEnv: Array<Map<string, string>> = [];
@@ -134,10 +136,11 @@ export class CapabilitySecurityManager {
   private depth = 0;
   private nodeCount = 0;
 
-  constructor(policyOverrides?: PartialCompilerSecurityPolicy) {
+  constructor(policyOverrides?: PartialCompilerSecurityPolicy, currentFilePath = 'main.ejs') {
     const manager = new SecurityPolicyManager(policyOverrides);
     this.policy = manager.policy;
     this.networkManager = manager.getNetworkManager();
+    this.currentFilePath = currentFilePath;
   }
 
   private failClosed(reason: string, line = 1, column = 1): void {
@@ -149,6 +152,39 @@ export class CapabilitySecurityManager {
       column,
       'Execution is blocked because capability verification could not complete.'
     );
+  }
+
+  private isBlockedModuleSpecifier(rawMod: string): boolean {
+    if (!rawMod || rawMod.includes('\0')) return true;
+    const modLower = rawMod.toLowerCase();
+    const BLOCKED_HOST_MODULES = new Set([
+      'fs', 'node:fs', 'fs/promises', 'node:fs/promises',
+      'child_process', 'node:child_process',
+      'net', 'node:net', 'dgram', 'node:dgram', 'tls', 'node:tls',
+      'http', 'node:http', 'https', 'node:https', 'http2', 'node:http2',
+      'os', 'node:os', 'path', 'node:path', 'vm', 'node:vm',
+      'worker_threads', 'node:worker_threads', 'cluster', 'node:cluster',
+      'process', 'node:process', 'module', 'node:module', 'inspector', 'node:inspector',
+      'dns', 'node:dns', 'readline', 'node:readline',
+    ]);
+    if (BLOCKED_HOST_MODULES.has(modLower) || modLower.startsWith('node:')) {
+      return true;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(rawMod)) {
+      return true;
+    }
+    const normalizedRel = rawMod.replace(/\\/g, '/');
+    if (normalizedRel.startsWith('/') || rawMod.startsWith('\\')) {
+      return true;
+    }
+    const segments = normalizedRel.split('/');
+    if (segments.includes('..') || normalizedRel.startsWith('./') || normalizedRel === '.') {
+      const resolved = resolveRelativeVirtualPath(this.currentFilePath, rawMod);
+      if (!resolved.ok) {
+        return true;
+      }
+    }
+    return false;
   }
 
   analyze(program: ProgramNode): CapabilitySecurityResult {
@@ -281,6 +317,9 @@ export class CapabilitySecurityManager {
 
   private preDeclareStatement(stmt: StatementNode): void {
     switch (stmt.kind) {
+      case 'ExportDeclaration':
+        if (stmt.declaration) this.preDeclareStatement(stmt.declaration);
+        break;
       case 'FunctionDeclaration':
       case 'ClassDeclaration':
       case 'StructDeclaration':
@@ -290,8 +329,12 @@ export class CapabilitySecurityManager {
         break;
       case 'ImportStatement':
         if (stmt.defaultImport) this.declare(stmt.defaultImport);
+        if (stmt.namespaceImport) this.declare(stmt.namespaceImport);
         if (stmt.alias) this.declare(stmt.alias);
         for (const n of stmt.namedImports) this.declare(n);
+        if (stmt.namedSpecifiers) {
+          for (const spec of stmt.namedSpecifiers) this.declare(spec.local);
+        }
         break;
       default:
         break;
@@ -478,34 +521,39 @@ export class CapabilitySecurityManager {
 
       case 'ImportStatement': {
         const rawMod = String(stmt.modulePath ?? '').trim();
-        const modLower = rawMod.toLowerCase();
-        const BLOCKED_HOST_MODULES = new Set([
-          'fs', 'node:fs', 'fs/promises', 'node:fs/promises',
-          'child_process', 'node:child_process',
-          'net', 'node:net', 'dgram', 'node:dgram', 'tls', 'node:tls',
-          'http', 'node:http', 'https', 'node:https', 'http2', 'node:http2',
-          'os', 'node:os', 'path', 'node:path', 'vm', 'node:vm',
-          'worker_threads', 'node:worker_threads', 'cluster', 'node:cluster',
-          'process', 'node:process', 'module', 'node:module', 'inspector', 'node:inspector',
-          'dns', 'node:dns', 'readline', 'node:readline',
-        ]);
-        if (
-          !rawMod ||
-          rawMod.includes('..') ||
-          rawMod.includes('\0') ||
-          /^[a-z]+:/i.test(rawMod) ||
-          BLOCKED_HOST_MODULES.has(modLower)
-        ) {
+        if (this.isBlockedModuleSpecifier(rawMod)) {
           this.error(
             'SEC105',
             `Importing host or untrusted module '${rawMod}' is blocked by security policy.`,
             stmt.line,
             stmt.column,
-            'Only built-in sandboxed stdlib/* modules and verified registry packages are allowed.'
+            'Only project modules, sandboxed stdlib/* modules, and approved packages are allowed.'
           );
         }
         break;
       }
+
+      case 'ExportDeclaration': {
+        if (stmt.source) {
+          const rawSrc = String(stmt.source).trim();
+          if (this.isBlockedModuleSpecifier(rawSrc)) {
+            this.error(
+              'SEC105',
+              `Re-exporting from untrusted module '${rawSrc}' is blocked by security policy.`,
+              stmt.line,
+              stmt.column
+            );
+          }
+        }
+        if (stmt.declaration) {
+          this.visitStatement(stmt.declaration);
+        }
+        if (stmt.defaultExpression) {
+          this.visitExpression(stmt.defaultExpression);
+        }
+        break;
+      }
+
       case 'EnumDeclaration':
       case 'TraitDeclaration':
       case 'StyleStatement':

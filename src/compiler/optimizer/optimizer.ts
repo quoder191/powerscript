@@ -342,6 +342,15 @@ export class ASTOptimizer {
           expression: this.optimizeExpression(stmt.expression),
         };
 
+      case 'ExportDeclaration':
+        return {
+          ...stmt,
+          declaration: stmt.declaration ? this.optimizeStatement(stmt.declaration) : undefined,
+          defaultExpression: stmt.defaultExpression
+            ? this.optimizeExpression(stmt.defaultExpression)
+            : undefined,
+        };
+
       case 'EnumDeclaration':
       case 'TraitDeclaration':
       case 'ImportStatement':
@@ -773,6 +782,13 @@ export class ASTOptimizer {
         break;
       case 'ExpressionStatement':
         this.collectIdentifierRefsInExpr(stmt.expression, out);
+        break;
+      case 'ExportDeclaration':
+        if (stmt.declaration) this.collectIdentifierRefsInStmt(stmt.declaration, out);
+        if (stmt.defaultExpression) this.collectIdentifierRefsInExpr(stmt.defaultExpression, out);
+        if (stmt.specifiers) {
+          for (const spec of stmt.specifiers) out.add(spec.local);
+        }
         break;
       default:
         break;

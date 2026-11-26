@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { CheckCircle2, AlertCircle, Save, X } from 'lucide-react';
 import {
   ASTInterpreter,
   compileEasyJS,
+  compileProject,
   disposeActiveBrowserSandbox,
   formatEasyJS,
-  runEasyJSAsync,
+  normalizeVirtualPath,
   runEasyJSInterpreted,
+  runProjectAsync,
+  runProjectInterpreted,
+  type CompileResult,
   type DebugSnapshot,
   type ExecuteAsyncOptions,
   type GuiEventDispatcher,
@@ -14,10 +19,17 @@ import {
   type RunResult,
   type VisualOutputItem,
 } from './compiler/index.ts';
-import { runEasyJSServerSandbox } from './compiler/sandboxClient.ts';
+import { runEasyJSProjectServerSandbox } from './compiler/sandboxClient.ts';
+import {
+  AuthCloudBar,
+  type CloudProjectSummary,
+  type GitHubUserSummary,
+  type SyncConflictInfo,
+} from './components/AuthCloudBar.tsx';
 import { Console, type TerminalEntry } from './components/Console.tsx';
 import { Editor } from './components/Editor.tsx';
 import { FileExplorer } from './components/FileExplorer.tsx';
+import { GitHubModal } from './components/GitHubModal.tsx';
 import { Output } from './components/Output.tsx';
 import { PopupDialog, type PopupRequest } from './components/PopupDialog.tsx';
 import { SyntaxGuide } from './components/SyntaxGuide.tsx';
@@ -28,16 +40,30 @@ import {
   type WorkspaceTab,
 } from './components/Toolbar.tsx';
 import {
-  createSavedFileRecord,
-  loadActiveFileId,
-  loadSavedFiles,
-  persistActiveFileId,
-  persistSavedFiles,
+  getUserProfile,
+  listCloudProjects,
+  loadCloudProjectWithFiles,
+  saveCloudProjectAtomic,
+  signInWithGooglePopup,
+  signOutGoogle,
+  subscribeGoogleAuth,
+  testFirestoreConnection,
+  upsertUserProfile,
+  type CloudProjectRecord,
+} from './lib/firebase.ts';
+import {
+  createWorkspaceProject,
+  loadProjectsWorkspace,
+  persistProjectsWorkspace,
   sanitizeFileName,
-  type SavedWorkspaceFile,
+  sanitizeProjectId,
+  toProjectFileMap,
+  type WorkspaceProject,
 } from './utils/fileStorage.ts';
+import { safeParseJsonResponse, tryParseJsonResponse } from './utils/http.ts';
 import { runGeneratorTests } from '../tests/generator.test.ts';
 import { runLexerTests, type TestCaseResult } from '../tests/lexer.test.ts';
+import { runModuleSystemTests } from '../tests/modules.test.ts';
 import { runParserTests } from '../tests/parser.test.ts';
 import { runAdversarialSecurityTests } from '../tests/security.adversarial.test.ts';
 import { runTransformerTests } from '../tests/transformer.test.ts';
@@ -478,14 +504,16 @@ print(*secretKey)
 ];
 
 async function executeAllTests(): Promise<TestCaseResult[]> {
-  const [genResults, secResults] = await Promise.all([
+  const [genResults, secResults, modResults] = await Promise.all([
     runGeneratorTests(),
     runAdversarialSecurityTests(),
+    runModuleSystemTests(),
   ]);
   return [
     ...runLexerTests(),
     ...runParserTests(),
     ...runTransformerTests(),
+    ...modResults,
     ...genResults,
     ...secResults,
   ];
@@ -526,14 +554,9 @@ function formatGuiDomTree(nodes: GuiVNodeSnapshot[], depth = 0): string[] {
 }
 
 export default function App() {
-  const initialFiles = useMemo(() => loadSavedFiles(), []);
-  const initialActiveId = useMemo(() => {
-    const candidate = loadActiveFileId();
-    return candidate && initialFiles.some((f) => f.id === candidate) ? candidate : null;
-  }, [initialFiles]);
-  const initialActiveFile = useMemo(
-    () => (initialActiveId ? initialFiles.find((f) => f.id === initialActiveId) ?? null : null),
-    [initialActiveId, initialFiles]
+  const initialWorkspace = useMemo(
+    () => loadProjectsWorkspace(PRESETS[0].code),
+    []
   );
 
   const [darkMode, setDarkMode] = useState(true);
@@ -541,16 +564,24 @@ export default function App() {
   const [showCode, setShowCode] = useState(false);
   const [showFiles, setShowFiles] = useState(false);
   const [consoleHidden, setConsoleHidden] = useState(false);
-  const [savedFiles, setSavedFiles] = useState<SavedWorkspaceFile[]>(initialFiles);
-  const [activeFileId, setActiveFileId] = useState<string | null>(initialActiveId);
+  const [projects, setProjects] = useState<WorkspaceProject[]>(initialWorkspace.projects);
+  const [activeProjectId, setActiveProjectId] = useState<string>(initialWorkspace.activeProjectId);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [saveDialogName, setSaveDialogName] = useState('my-app.ejs');
 
+  // Auth & Cloud Sync State
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [githubUser, setGitHubUser] = useState<GitHubUserSummary | null>(null);
+  const [githubConfigured, setGitHubConfigured] = useState(false);
+  const [cloudProjects, setCloudProjects] = useState<CloudProjectSummary[]>([]);
+  const [syncState, setSyncState] = useState<'local' | 'saving' | 'synced' | 'conflict' | 'error'>('local');
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncConflict, setSyncConflict] = useState<SyncConflictInfo | null>(null);
+  const [pendingConflictProject, setPendingConflictProject] = useState<WorkspaceProject | null>(null);
+  const [githubModalOpen, setGitHubModalOpen] = useState(false);
+
   const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESETS[0].id);
   const [engine, setEngine] = useState<ExecutionEngine>('server-sandbox');
-  const [source, setSource] = useState<string>(
-    initialActiveFile ? initialActiveFile.content : PRESETS[0].code
-  );
   const [focusedLine, setFocusedLine] = useState<number | null>(null);
   const [breakpoints, setBreakpoints] = useState<number[]>([]);
   const [testResults, setTestResults] = useState<TestCaseResult[]>([]);
@@ -577,6 +608,7 @@ export default function App() {
   const activeDebuggerRef = useRef<ASTInterpreter | null>(null);
   const activeRunAbortRef = useRef<AbortController | null>(null);
   const guiDispatcherRef = useRef<GuiEventDispatcher | null>(null);
+  const autosaveTimerRef = useRef<number | null>(null);
   const runSeqRef = useRef(0);
   const termSeqRef = useRef(2);
 
@@ -584,16 +616,50 @@ export default function App() {
     setTerminalEntries((prev) => [...prev, { id: termSeqRef.current++, kind, text }]);
   }, []);
 
-  const activeSavedFile = useMemo(
-    () => (activeFileId ? savedFiles.find((f) => f.id === activeFileId) ?? null : null),
-    [activeFileId, savedFiles]
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) ?? projects[0],
+    [projects, activeProjectId]
   );
 
-  const hasUnsavedChanges = useMemo(() => {
-    if (activeSavedFile) return source !== activeSavedFile.content;
-    const preset = PRESETS.find((p) => p.id === selectedPresetId);
-    return preset ? source !== preset.code : source.trim().length > 0;
-  }, [activeSavedFile, selectedPresetId, source]);
+  const activeFilePath = useMemo(() => {
+    if (activeProject.files[activeProject.activeFile]) return activeProject.activeFile;
+    if (activeProject.files[activeProject.entryFile]) return activeProject.entryFile;
+    return Object.keys(activeProject.files)[0] ?? 'main.ejs';
+  }, [activeProject]);
+
+  const source = activeProject.files[activeFilePath]?.content ?? '';
+
+  const setSource = useCallback(
+    (nextContent: string) => {
+      const now = Date.now();
+      setProjects((prev) =>
+        prev.map((p) => {
+          if (p.id !== activeProject.id) return p;
+          return {
+            ...p,
+            activeFile: activeFilePath,
+            updatedAt: now,
+            dirty: true,
+            files: {
+              ...p.files,
+              [activeFilePath]: {
+                ...(p.files[activeFilePath] ?? { updatedAt: now }),
+                content: nextContent,
+                updatedAt: now,
+              },
+            },
+          };
+        })
+      );
+    },
+    [activeProject.id, activeFilePath]
+  );
+
+  const hasUnsavedChanges = Boolean(activeProject.dirty);
+
+  useEffect(() => {
+    persistProjectsWorkspace(projects, activeProject.id);
+  }, [projects, activeProject.id]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -601,23 +667,394 @@ export default function App() {
     else root.classList.remove('dark');
   }, [darkMode]);
 
-  useEffect(() => {
-    persistActiveFileId(activeFileId);
-  }, [activeFileId]);
+  const activeFileMap = useMemo(() => toProjectFileMap(activeProject), [activeProject]);
 
-  // Run initial program and defer unit test suite so UI mounts cleanly
+  // Live project compilation + active-file symbol inspection
+  const liveProjectCompile = useMemo(
+    () => compileProject(activeFileMap, activeProject.entryFile),
+    [activeFileMap, activeProject.entryFile]
+  );
+
+  const activeFileAstCompile = useMemo(() => compileEasyJS(source, { optimize: false }), [source]);
+
+  const liveCompile: CompileResult = useMemo(() => {
+    const entryDiagnostics = liveProjectCompile.diagnostics.map((d) =>
+      d.file && d.file !== activeFilePath
+        ? { ...d, message: `[${d.file}] ${d.message}` }
+        : d
+    );
+    return {
+      ...activeFileAstCompile,
+      success: liveProjectCompile.success,
+      code: liveProjectCompile.code,
+      diagnostics: entryDiagnostics,
+      securityVerdict: liveProjectCompile.securityVerdict,
+      timings: {
+        ...activeFileAstCompile.timings,
+        totalMs: liveProjectCompile.timings.totalMs,
+      },
+    };
+  }, [activeFileAstCompile, liveProjectCompile, activeFilePath]);
+
+  const refreshCloudProjects = useCallback(
+    async (gUser: User | null, ghUser: GitHubUserSummary | null) => {
+      const combined: CloudProjectSummary[] = [];
+      if (gUser && gUser.emailVerified) {
+        try {
+          const fbList = await listCloudProjects(gUser.uid);
+          for (const item of fbList) {
+            combined.push({
+              id: item.id,
+              name: item.name,
+              entryFile: item.entryFile,
+              revision: item.revision,
+              updatedAt: item.updatedAtMs,
+              provider: 'firebase',
+              githubRepoLabel: item.githubRepo ? `${item.githubOwner}/${item.githubRepo}` : undefined,
+            });
+          }
+        } catch {
+          // Handled cleanly if offline
+        }
+      }
+      if (ghUser) {
+        try {
+          const res = await fetch('/api/workspace/projects', { credentials: 'same-origin' });
+          if (res.ok) {
+            const data = await tryParseJsonResponse<{
+              projects?: Array<{
+                id: string;
+                name: string;
+                entryFile: string;
+                revision: number;
+                updatedAt: number;
+                githubRepo?: { owner: string; repo: string };
+              }>;
+            }>(res);
+            for (const item of data?.projects ?? []) {
+              combined.push({
+                id: item.id,
+                name: item.name,
+                entryFile: item.entryFile,
+                revision: item.revision,
+                updatedAt: item.updatedAt,
+                provider: 'github',
+                githubRepoLabel: item.githubRepo
+                  ? `${item.githubRepo.owner}/${item.githubRepo.repo}`
+                  : undefined,
+              });
+            }
+          }
+        } catch {
+          // Ignore transient fetch failure
+        }
+      }
+      combined.sort((a, b) => b.updatedAt - a.updatedAt);
+      setCloudProjects(combined);
+    },
+    []
+  );
+
+  const syncProjectToCloud = useCallback(
+    async (
+      targetProject: WorkspaceProject,
+      options: { forceOverwrite?: boolean } = {}
+    ): Promise<boolean> => {
+      if (!googleUser && !githubUser) {
+        setSyncState('local');
+        return false;
+      }
+
+      setSyncState('saving');
+      setSyncMessage(null);
+      let updatedRevision = targetProject.revision;
+      let anySynced = false;
+
+      try {
+        if (googleUser && googleUser.emailVerified) {
+          const fbRes = await saveCloudProjectAtomic(googleUser, {
+            id: targetProject.id,
+            name: targetProject.name,
+            entryFile: targetProject.entryFile,
+            activeFile: targetProject.activeFile,
+            expectedRevision:
+              options.forceOverwrite || targetProject.revision === 0
+                ? undefined
+                : targetProject.revision,
+            files: targetProject.files,
+            githubOwner: targetProject.githubRepo?.owner ?? '',
+            githubRepo: targetProject.githubRepo?.repo ?? '',
+            githubBranch: targetProject.githubRepo?.branch ?? '',
+            githubBaseSha: targetProject.githubRepo?.baseSha ?? '',
+          });
+
+          if (!fbRes.ok) {
+            const serverProj = fbRes.serverProject as CloudProjectRecord;
+            const restored = createWorkspaceProject(
+              serverProj.name,
+              serverProj.files,
+              serverProj.entryFile,
+              {
+                id: serverProj.id,
+                activeFile: serverProj.activeFile,
+                revision: serverProj.revision,
+                updatedAt: serverProj.updatedAtMs,
+                githubRepo:
+                  serverProj.githubOwner && serverProj.githubRepo
+                    ? {
+                        owner: serverProj.githubOwner,
+                        repo: serverProj.githubRepo,
+                        branch: serverProj.githubBranch || 'main',
+                        baseSha: serverProj.githubBaseSha || undefined,
+                      }
+                    : undefined,
+                dirty: false,
+              }
+            );
+            setPendingConflictProject(restored);
+            setSyncConflict({
+              provider: 'firebase',
+              localRevision: targetProject.revision,
+              remoteRevision: serverProj.revision,
+              remoteProjectName: serverProj.name,
+              remoteUpdatedAt: serverProj.updatedAtMs,
+            });
+            setSyncState('conflict');
+            return false;
+          }
+          updatedRevision = fbRes.revision;
+          anySynced = true;
+          await upsertUserProfile(googleUser, {
+            activeProjectId: targetProject.id,
+            githubConnected: Boolean(githubUser),
+            githubLogin: githubUser?.login ?? '',
+          });
+        }
+
+        if (githubUser) {
+          const ghRes = await fetch('/api/workspace/projects', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: targetProject.id,
+              name: targetProject.name,
+              entryFile: targetProject.entryFile,
+              activeFile: targetProject.activeFile,
+              expectedRevision:
+                options.forceOverwrite || targetProject.revision === 0
+                  ? undefined
+                  : targetProject.revision,
+              files: targetProject.files,
+              githubRepo: targetProject.githubRepo,
+            }),
+          });
+          const ghData = await safeParseJsonResponse<{
+            ok?: boolean;
+            conflict?: boolean;
+            currentProject?: {
+              id: string;
+              name: string;
+              entryFile: string;
+              activeFile: string;
+              revision: number;
+              updatedAt: number;
+              files: Record<string, { content: string; updatedAt: number }>;
+              githubRepo?: { owner: string; repo: string; branch: string; baseSha?: string };
+            };
+            project?: { revision: number };
+            error?: string;
+          }>(ghRes, '/api/workspace/projects');
+
+          if (ghRes.status === 409 && ghData.conflict && ghData.currentProject) {
+            const sp = ghData.currentProject;
+            setPendingConflictProject(
+              createWorkspaceProject(sp.name, sp.files, sp.entryFile, {
+                id: sp.id,
+                activeFile: sp.activeFile,
+                revision: sp.revision,
+                updatedAt: sp.updatedAt,
+                githubRepo: sp.githubRepo,
+                dirty: false,
+              })
+            );
+            setSyncConflict({
+              provider: 'github',
+              localRevision: targetProject.revision,
+              remoteRevision: sp.revision,
+              remoteProjectName: sp.name,
+              remoteUpdatedAt: sp.updatedAt,
+            });
+            setSyncState('conflict');
+            return false;
+          }
+
+          if (!ghRes.ok) {
+            throw new Error(ghData.error || 'GitHub cloud workspace save failed.');
+          }
+          if (typeof ghData.project?.revision === 'number') {
+            updatedRevision = Math.max(updatedRevision, ghData.project.revision);
+          }
+          anySynced = true;
+        }
+
+        if (anySynced) {
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === targetProject.id
+                ? { ...p, revision: updatedRevision, dirty: false }
+                : p
+            )
+          );
+          setSyncState('synced');
+          await refreshCloudProjects(googleUser, githubUser);
+        }
+        return true;
+      } catch (err) {
+        setSyncState('error');
+        setSyncMessage(err instanceof Error ? err.message : 'Cloud sync failed.');
+        return false;
+      }
+    },
+    [googleUser, githubUser, refreshCloudProjects]
+  );
+
+  // Debounced automatic cloud saving whenever active project has dirty edits
   useEffect(() => {
-    const initialCode = initialActiveFile ? initialActiveFile.content : PRESETS[0].code;
-    void executeProgram(initialCode, 'server-sandbox');
+    if (!activeProject.dirty || (!googleUser && !githubUser) || syncState === 'conflict') {
+      return;
+    }
+    if (autosaveTimerRef.current) {
+      window.clearTimeout(autosaveTimerRef.current);
+    }
+    autosaveTimerRef.current = window.setTimeout(() => {
+      void syncProjectToCloud(activeProject);
+    }, 1800);
+    return () => {
+      if (autosaveTimerRef.current) {
+        window.clearTimeout(autosaveTimerRef.current);
+      }
+    };
+  }, [activeProject, googleUser, githubUser, syncState, syncProjectToCloud]);
+
+  // Initialize Auth & Cloud Listeners + Initial Run
+  useEffect(() => {
+    void testFirestoreConnection();
+
+    const loadProvidersAndGitHub = async () => {
+      try {
+        const [provRes, meRes] = await Promise.all([
+          fetch('/api/auth/providers', { credentials: 'same-origin' }),
+          fetch('/api/auth/github/me', { credentials: 'same-origin' }),
+        ]);
+        if (provRes.ok) {
+          const provData = await tryParseJsonResponse<{ githubConfigured?: boolean }>(provRes);
+          if (provData) setGitHubConfigured(Boolean(provData.githubConfigured));
+        }
+        if (meRes.ok) {
+          const meData = await tryParseJsonResponse<{
+            authenticated?: boolean;
+            user?: GitHubUserSummary | null;
+          }>(meRes);
+          if (meData) {
+            setGitHubUser(meData.authenticated && meData.user ? meData.user : null);
+          }
+        }
+      } catch {
+        // Offline or server unavailable
+      }
+    };
+    void loadProvidersAndGitHub();
+
+    const unsubGoogle = subscribeGoogleAuth((user) => {
+      setGoogleUser(user);
+    });
+
+    const onOAuthMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { type?: string; provider?: string; error?: string } | null;
+      if (!data || data.provider !== 'github') return;
+      if (data.type === 'OAUTH_AUTH_SUCCESS') {
+        void fetch('/api/auth/github/me', { credentials: 'same-origin' })
+          .then((r) => (r.ok ? tryParseJsonResponse<{ authenticated?: boolean; user?: GitHubUserSummary | null }>(r) : null))
+          .then((d) => {
+            if (d?.authenticated && d.user) {
+              setGitHubUser(d.user);
+              appendTerminal('out', `Signed in with GitHub as @${d.user.login}.`);
+            }
+          })
+          .catch(() => {
+            setSyncMessage('Unable to verify GitHub session after sign-in.');
+            setSyncState('error');
+          });
+      } else if (data.type === 'OAUTH_AUTH_ERROR') {
+        setSyncMessage(data.error || 'GitHub authentication failed.');
+        setSyncState('error');
+      }
+    };
+    window.addEventListener('message', onOAuthMessage);
+
+    void executeProgram(toProjectFileMap(activeProject), activeProject.entryFile, 'server-sandbox');
     const timer = window.setTimeout(() => {
       void executeAllTests().then((results) => setTestResults(results));
     }, 80);
-    return () => window.clearTimeout(timer);
+
+    return () => {
+      unsubGoogle();
+      window.removeEventListener('message', onOAuthMessage);
+      window.clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Live compile on edit for diagnostics and preview status
-  const liveCompile = useMemo(() => compileEasyJS(source), [source]);
+  useEffect(() => {
+    void refreshCloudProjects(googleUser, githubUser);
+    if (googleUser && googleUser.emailVerified) {
+      void upsertUserProfile(googleUser, {
+        githubConnected: Boolean(githubUser),
+        githubLogin: githubUser?.login ?? '',
+        activeProjectId: activeProject.id,
+      }).catch(() => {});
+
+      // Cross-device recovery check: if user has a remote active project and local workspace is pristine default
+      if (activeProject.id === 'default_workspace' && !activeProject.dirty && activeProject.revision === 0) {
+        void getUserProfile(googleUser.uid)
+          .then(async (prof) => {
+            if (prof?.activeProjectId && prof.activeProjectId !== 'default_workspace') {
+              const recovered = await loadCloudProjectWithFiles(googleUser.uid, prof.activeProjectId);
+              if (recovered) {
+                const proj = createWorkspaceProject(
+                  recovered.name,
+                  recovered.files,
+                  recovered.entryFile,
+                  {
+                    id: recovered.id,
+                    activeFile: recovered.activeFile,
+                    revision: recovered.revision,
+                    updatedAt: recovered.updatedAtMs,
+                    githubRepo:
+                      recovered.githubOwner && recovered.githubRepo
+                        ? {
+                            owner: recovered.githubOwner,
+                            repo: recovered.githubRepo,
+                            branch: recovered.githubBranch || 'main',
+                            baseSha: recovered.githubBaseSha || undefined,
+                          }
+                        : undefined,
+                    dirty: false,
+                  }
+                );
+                setProjects((prev) => [proj, ...prev.filter((p) => p.id !== proj.id)]);
+                setActiveProjectId(proj.id);
+                setSyncState('synced');
+              }
+            }
+          })
+          .catch(() => {});
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [googleUser, githubUser]);
 
   useEffect(() => {
     return () => {
@@ -772,7 +1209,8 @@ export default function App() {
   });
 
   const executeProgram = async (
-    codeToRun: string,
+    fileMap: Record<string, string>,
+    entryPath: string,
     selectedEngine: ExecutionEngine = engine
   ) => {
     cancelActiveRun();
@@ -786,16 +1224,24 @@ export default function App() {
     const ioOpts = buildIoOptions(seq, controller.signal);
     const result =
       selectedEngine === 'server-sandbox'
-        ? await runEasyJSServerSandbox(codeToRun, ioOpts)
+        ? await runEasyJSProjectServerSandbox(fileMap, entryPath, ioOpts)
         : selectedEngine === 'interpreter'
-          ? await runEasyJSInterpreted(codeToRun, ioOpts)
-          : await runEasyJSAsync(codeToRun, ioOpts);
+          ? await runProjectInterpreted(fileMap, entryPath, ioOpts)
+          : await runProjectAsync(fileMap, entryPath, ioOpts);
 
     if (runSeqRef.current === seq) {
       if (activeRunAbortRef.current === controller) {
         activeRunAbortRef.current = null;
       }
-      setRunResult(result);
+      const adaptedRunResult: RunResult = {
+        ...activeFileAstCompile,
+        success: result.success,
+        code: result.code,
+        diagnostics: result.diagnostics,
+        securityVerdict: result.securityVerdict,
+        execution: result.execution,
+      };
+      setRunResult(adaptedRunResult);
       setIsRunning(false);
       setPendingPrompt(null);
     }
@@ -838,88 +1284,174 @@ export default function App() {
     }
   };
 
-  // --- File Saving & Local Storage Management ---
-  const saveAsNamedFile = useCallback(
-    (rawName: string, contentToSave: string = source): SavedWorkspaceFile => {
-      const cleanName = sanitizeFileName(rawName);
-      const existing = savedFiles.find(
-        (f) => f.name.toLowerCase() === cleanName.toLowerCase()
+  // --- Nested Multi-File & Project Management ---
+  const saveFileAtPath = useCallback(
+    (rawPath: string, contentToSave: string = source): string => {
+      const cleanPath = sanitizeFileName(rawPath);
+      const now = Date.now();
+      const updatedProject: WorkspaceProject = {
+        ...activeProject,
+        activeFile: cleanPath,
+        updatedAt: now,
+        dirty: true,
+        files: {
+          ...activeProject.files,
+          [cleanPath]: { content: contentToSave, updatedAt: now },
+        },
+      };
+      setProjects((prev) =>
+        prev.map((p) => (p.id === activeProject.id ? updatedProject : p))
       );
-      let target: SavedWorkspaceFile;
-      let nextFiles: SavedWorkspaceFile[];
-      if (existing) {
-        target = { ...existing, name: cleanName, content: contentToSave, updatedAt: Date.now() };
-        nextFiles = savedFiles.map((f) => (f.id === existing.id ? target : f));
-      } else {
-        target = createSavedFileRecord(cleanName, contentToSave);
-        nextFiles = [...savedFiles, target];
+      appendTerminal('out', `Saved "${cleanPath}" in project "${activeProject.name}".`);
+      if (googleUser || githubUser) {
+        void syncProjectToCloud(updatedProject);
       }
-      setSavedFiles(nextFiles);
-      persistSavedFiles(nextFiles);
-      setActiveFileId(target.id);
-      appendTerminal('out', `Saved "${target.name}" to localStorage (${target.content.length} chars).`);
-      return target;
+      return cleanPath;
     },
-    [savedFiles, source, appendTerminal]
+    [activeProject, source, appendTerminal, googleUser, githubUser, syncProjectToCloud]
   );
 
   const handleSaveCurrentFile = useCallback(() => {
-    if (activeSavedFile) {
-      const updated: SavedWorkspaceFile = {
-        ...activeSavedFile,
-        content: source,
-        updatedAt: Date.now(),
-      };
-      const nextFiles = savedFiles.map((f) => (f.id === updated.id ? updated : f));
-      setSavedFiles(nextFiles);
-      persistSavedFiles(nextFiles);
-      appendTerminal('out', `Saved changes to "${updated.name}".`);
-    } else {
-      setSaveDialogName(`${selectedPresetId || 'my-app'}.ejs`);
-      setSaveDialogOpen(true);
+    saveFileAtPath(activeFilePath, source);
+  }, [saveFileAtPath, activeFilePath, source]);
+
+  const handleCreateFile = (rawPath: string) => {
+    const cleanPath = normalizeVirtualPath(sanitizeFileName(rawPath));
+    if (activeProject.files[cleanPath]) {
+      setProjects((prev) =>
+        prev.map((p) => (p.id === activeProject.id ? { ...p, activeFile: cleanPath } : p))
+      );
+      return;
     }
-  }, [activeSavedFile, savedFiles, source, selectedPresetId, appendTerminal]);
-
-  const handleCreateNewFile = (rawName: string) => {
-    const cleanName = sanitizeFileName(rawName);
-    const starter = `# ${cleanName}\nimport yourgui from "stdlib/yourgui"\n\nheading("${cleanName}")\ntext("Edit this file and click Run Code to preview.")\n`;
-    const created = saveAsNamedFile(cleanName, starter);
-    setSource(created.content);
-    setFocusedLine(null);
-    void executeProgram(created.content, engine);
-  };
-
-  const handleOpenSavedFile = (id: string) => {
-    const found = savedFiles.find((f) => f.id === id);
-    if (!found) return;
-    setActiveFileId(found.id);
-    setSource(found.content);
-    setFocusedLine(null);
-    void executeProgram(found.content, engine);
-    appendTerminal('out', `Opened "${found.name}" from File Explorer.`);
-  };
-
-  const handleRenameSavedFile = (id: string, nextRawName: string) => {
-    const clean = sanitizeFileName(nextRawName);
-    const nextFiles = savedFiles.map((f) =>
-      f.id === id ? { ...f, name: clean, updatedAt: Date.now() } : f
+    const starter = cleanPath.endsWith('.json')
+      ? '{\n  "name": "config"\n}\n'
+      : `# ${cleanPath}\nexport fn hello(name: str = "EasyJS") -> str {\n  return "Hello from " + name\n}\n`;
+    const now = Date.now();
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? {
+              ...p,
+              activeFile: cleanPath,
+              updatedAt: now,
+              dirty: true,
+              files: {
+                ...p.files,
+                [cleanPath]: { content: starter, updatedAt: now },
+              },
+            }
+          : p
+      )
     );
-    setSavedFiles(nextFiles);
-    persistSavedFiles(nextFiles);
-    appendTerminal('out', `Renamed file to "${clean}".`);
+    setFocusedLine(null);
+    setShowCode(true);
+    appendTerminal('out', `Created "${cleanPath}".`);
   };
 
-  const handleDeleteSavedFile = (id: string) => {
-    const target = savedFiles.find((f) => f.id === id);
-    const nextFiles = savedFiles.filter((f) => f.id !== id);
-    setSavedFiles(nextFiles);
-    persistSavedFiles(nextFiles);
-    if (activeFileId === id) {
-      setActiveFileId(null);
+  const handleCreateFolder = (folderPath: string) => {
+    const cleanFolder = normalizeVirtualPath(folderPath).replace(/\/+$/, '');
+    const starterFile = `${cleanFolder}/index.ejs`;
+    handleCreateFile(starterFile);
+  };
+
+  const handleOpenFile = (path: string) => {
+    if (!activeProject.files[path]) return;
+    setProjects((prev) =>
+      prev.map((p) => (p.id === activeProject.id ? { ...p, activeFile: path } : p))
+    );
+    setFocusedLine(null);
+    setShowCode(true);
+    appendTerminal('out', `Opened "${path}".`);
+  };
+
+  const handleSetEntryFile = (path: string) => {
+    if (!activeProject.files[path]) return;
+    const now = Date.now();
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? { ...p, entryFile: path, updatedAt: now, dirty: true }
+          : p
+      )
+    );
+    appendTerminal('out', `Entry file set to "${path}".`);
+  };
+
+  const handleRenameFile = (oldPath: string, nextRawPath: string) => {
+    const nextPath = normalizeVirtualPath(sanitizeFileName(nextRawPath));
+    const entry = activeProject.files[oldPath];
+    if (!entry || oldPath === nextPath) return;
+    const now = Date.now();
+    const nextFiles = { ...activeProject.files };
+    delete nextFiles[oldPath];
+    nextFiles[nextPath] = { ...entry, updatedAt: now };
+
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? {
+              ...p,
+              entryFile: p.entryFile === oldPath ? nextPath : p.entryFile,
+              activeFile: p.activeFile === oldPath ? nextPath : p.activeFile,
+              updatedAt: now,
+              dirty: true,
+              files: nextFiles,
+            }
+          : p
+      )
+    );
+    appendTerminal('out', `Moved "${oldPath}" -> "${nextPath}".`);
+  };
+
+  const handleDeleteFile = (path: string) => {
+    const remainingKeys = Object.keys(activeProject.files).filter((k) => k !== path);
+    if (remainingKeys.length === 0) return;
+    const nextFiles = { ...activeProject.files };
+    delete nextFiles[path];
+    const now = Date.now();
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? {
+              ...p,
+              entryFile: p.entryFile === path ? remainingKeys[0] : p.entryFile,
+              activeFile: p.activeFile === path ? remainingKeys[0] : p.activeFile,
+              updatedAt: now,
+              dirty: true,
+              files: nextFiles,
+            }
+          : p
+      )
+    );
+    appendTerminal('out', `Deleted "${path}".`);
+  };
+
+  const handleDeleteFolder = (folderPath: string) => {
+    const prefix = `${folderPath.replace(/\/+$/, '')}/`;
+    const remainingKeys = Object.keys(activeProject.files).filter(
+      (k) => !k.startsWith(prefix) && k !== folderPath
+    );
+    if (remainingKeys.length === 0) return;
+    const nextFiles: WorkspaceProject['files'] = {};
+    for (const k of remainingKeys) {
+      nextFiles[k] = activeProject.files[k];
     }
-    if (target) {
-      appendTerminal('out', `Deleted "${target.name}" from localStorage.`);
-    }
+    const now = Date.now();
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? {
+              ...p,
+              entryFile: nextFiles[p.entryFile] ? p.entryFile : remainingKeys[0],
+              activeFile: nextFiles[p.activeFile] ? p.activeFile : remainingKeys[0],
+              updatedAt: now,
+              dirty: true,
+              files: nextFiles,
+            }
+          : p
+      )
+    );
+    appendTerminal('out', `Deleted folder "${folderPath}/".`);
   };
 
   // Global Ctrl/Cmd+S shortcut
@@ -935,7 +1467,7 @@ export default function App() {
   }, [handleSaveCurrentFile]);
 
   const handleRun = () => {
-    void executeProgram(source, engine);
+    void executeProgram(toProjectFileMap(activeProject), activeProject.entryFile, engine);
   };
 
   const handleFormat = () => {
@@ -957,24 +1489,40 @@ export default function App() {
   const handleSelectPreset = (id: string) => {
     const preset = PRESETS.find((p) => p.id === id);
     if (!preset) return;
-    setActiveFileId(null);
     setSelectedPresetId(id);
-    setSource(preset.code);
     setFocusedLine(null);
-    void executeProgram(preset.code, engine);
+    const now = Date.now();
+    const updatedFiles = {
+      ...activeProject.files,
+      [activeProject.entryFile]: { content: preset.code, updatedAt: now },
+    };
+    const nextMap: Record<string, string> = {};
+    for (const [k, v] of Object.entries(updatedFiles)) nextMap[k] = v.content;
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? {
+              ...p,
+              activeFile: p.entryFile,
+              updatedAt: now,
+              dirty: true,
+              files: updatedFiles,
+            }
+          : p
+      )
+    );
+    void executeProgram(nextMap, activeProject.entryFile, engine);
   };
 
   const handleReset = () => {
-    if (activeSavedFile) {
-      setSource(activeSavedFile.content);
-      setFocusedLine(null);
-      void executeProgram(activeSavedFile.content, engine);
-      return;
-    }
     const preset = PRESETS.find((p) => p.id === selectedPresetId) ?? PRESETS[0];
     setSource(preset.code);
     setFocusedLine(null);
-    void executeProgram(preset.code, engine);
+    void executeProgram(
+      { ...toProjectFileMap(activeProject), [activeFilePath]: preset.code },
+      activeProject.entryFile,
+      engine
+    );
   };
 
   const handleRunTests = () => {
@@ -1034,8 +1582,8 @@ export default function App() {
       return;
     }
     if (cmd === 'run') {
-      void executeProgram(source, engine);
-      appendTerminal('out', 'Executed active program.');
+      void executeProgram(toProjectFileMap(activeProject), activeProject.entryFile, engine);
+      appendTerminal('out', `Executed project from "${activeProject.entryFile}".`);
       return;
     }
     if (cmd === 'debug') {
@@ -1073,51 +1621,56 @@ export default function App() {
       return;
     }
     if (cmd === 'ls') {
-      if (savedFiles.length === 0) {
-        appendTerminal('out', 'No saved files in localStorage yet. Use "save <name>" to store one.');
-      } else {
-        appendTerminal(
-          'out',
-          savedFiles
-            .map((f) => `${f.id === activeFileId ? '* ' : '  '}${f.name} (${f.content.split('\n').length} lines)`)
-            .join('\n')
-        );
-      }
+      const paths = Object.keys(activeProject.files).sort();
+      appendTerminal(
+        'out',
+        paths
+          .map(
+            (p) =>
+              `${p === activeFilePath ? '* ' : '  '}${p}${p === activeProject.entryFile ? ' [entry]' : ''}`
+          )
+          .join('\n')
+      );
       return;
     }
     if (cmd === 'save') {
       if (!argRest) {
         handleSaveCurrentFile();
       } else {
-        const saved = saveAsNamedFile(argRest, source);
-        appendTerminal('out', `File explorer updated with "${saved.name}".`);
+        saveFileAtPath(argRest, source);
       }
       return;
     }
     if (cmd === 'open') {
       if (!argRest) {
-        appendTerminal('err', 'Usage: open <filename>');
+        appendTerminal('err', 'Usage: open <path>');
         return;
       }
-      const match = savedFiles.find(
-        (f) => f.name.toLowerCase() === argRest.toLowerCase() || f.name.toLowerCase() === sanitizeFileName(argRest).toLowerCase()
+      const paths = Object.keys(activeProject.files);
+      const match = paths.find(
+        (p) =>
+          p.toLowerCase() === argRest.toLowerCase() ||
+          p.toLowerCase() === sanitizeFileName(argRest).toLowerCase()
       );
       if (!match) {
-        appendTerminal('err', `Saved file "${argRest}" not found in localStorage.`);
+        appendTerminal('err', `File "${argRest}" not found in project.`);
         return;
       }
-      handleOpenSavedFile(match.id);
+      handleOpenFile(match);
       return;
     }
     if (cmd === 'rm') {
-      const match = savedFiles.find(
-        (f) => f.name.toLowerCase() === argRest.toLowerCase() || f.name.toLowerCase() === sanitizeFileName(argRest).toLowerCase()
+      const paths = Object.keys(activeProject.files);
+      const match = paths.find(
+        (p) =>
+          p.toLowerCase() === argRest.toLowerCase() ||
+          p.toLowerCase() === sanitizeFileName(argRest).toLowerCase()
       );
       if (!match) {
-        appendTerminal('err', `Saved file "${argRest}" not found.`);
+        appendTerminal('err', `File "${argRest}" not found.`);
         return;
       }
-      handleDeleteSavedFile(match.id);
+      handleDeleteFile(match);
       return;
     }
     if (cmd === 'vars') {
@@ -1181,7 +1734,7 @@ export default function App() {
     if (cmd === 'location' || cmd === 'pwd') {
       appendTerminal(
         'out',
-        `Browser location: ${typeof window !== 'undefined' ? window.location.href : 'N/A'}\nActive file: ${activeSavedFile ? activeSavedFile.name : '(preset)'}`
+        `Browser location: ${typeof window !== 'undefined' ? window.location.href : 'N/A'}\nActive file: ${activeFilePath} (entry: ${activeProject.entryFile})`
       );
       return;
     }
@@ -1202,6 +1755,189 @@ export default function App() {
       appendTerminal('out', String(res.execution.returnValue));
     } else {
       appendTerminal('out', '(ok)');
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    const user = await signInWithGooglePopup();
+    appendTerminal('out', `Signed in with Google as ${user.email || user.displayName || user.uid}.`);
+  };
+
+  const handleGoogleSignOut = async () => {
+    await signOutGoogle();
+    setGoogleUser(null);
+    appendTerminal('out', 'Signed out of Google.');
+  };
+
+  const handleGitHubSignIn = async () => {
+    const res = await fetch('/api/auth/github/url', { credentials: 'same-origin' });
+    const data = await safeParseJsonResponse<{ url?: string; error?: string }>(
+      res,
+      '/api/auth/github/url'
+    );
+    if (!res.ok || !data.url) {
+      throw new Error(data.error || 'GitHub OAuth is not available.');
+    }
+    const popup = window.open(
+      data.url,
+      'ps_github_oauth',
+      'width=600,height=720,resizable=yes,scrollbars=yes'
+    );
+    if (!popup) {
+      throw new Error('Popup blocked by browser. Please allow popups for GitHub sign-in.');
+    }
+  };
+
+  const handleGitHubSignOut = async () => {
+    await fetch('/api/auth/github/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+    setGitHubUser(null);
+    appendTerminal('out', 'Signed out of GitHub.');
+  };
+
+  const handleSelectLocalProject = (projectId: string) => {
+    const target = projects.find((p) => p.id === projectId);
+    if (!target) return;
+    setActiveProjectId(target.id);
+    setFocusedLine(null);
+    void executeProgram(toProjectFileMap(target), target.entryFile, engine);
+  };
+
+  const handleCreateProject = (name: string) => {
+    const created = createWorkspaceProject(
+      name,
+      {
+        'main.ejs': `import { hello } from "src/greet"\nprint(hello("${name}"))\n`,
+        'src/greet.ejs': `export fn hello(projectName: str) -> str {\n  return "Welcome to " + projectName\n}\n`,
+      },
+      'main.ejs',
+      { dirty: true }
+    );
+    setProjects((prev) => [created, ...prev]);
+    setActiveProjectId(created.id);
+    setShowFiles(true);
+    setShowCode(true);
+    void executeProgram(toProjectFileMap(created), created.entryFile, engine);
+  };
+
+  const handleDeleteProject = (projectId: string) => {
+    const remaining = projects.filter((p) => p.id !== projectId);
+    if (remaining.length === 0) return;
+    setProjects(remaining);
+    if (activeProject.id === projectId) {
+      setActiveProjectId(remaining[0].id);
+      void executeProgram(toProjectFileMap(remaining[0]), remaining[0].entryFile, engine);
+    }
+  };
+
+  const handleRecoverCloudProject = async (summary: CloudProjectSummary) => {
+    if (summary.provider === 'firebase' && googleUser) {
+      const recovered = await loadCloudProjectWithFiles(googleUser.uid, summary.id);
+      if (!recovered) return;
+      const proj = createWorkspaceProject(
+        recovered.name,
+        recovered.files,
+        recovered.entryFile,
+        {
+          id: recovered.id,
+          activeFile: recovered.activeFile,
+          revision: recovered.revision,
+          updatedAt: recovered.updatedAtMs,
+          githubRepo:
+            recovered.githubOwner && recovered.githubRepo
+              ? {
+                  owner: recovered.githubOwner,
+                  repo: recovered.githubRepo,
+                  branch: recovered.githubBranch || 'main',
+                  baseSha: recovered.githubBaseSha || undefined,
+                }
+              : undefined,
+          dirty: false,
+        }
+      );
+      setProjects((prev) => [proj, ...prev.filter((p) => p.id !== proj.id)]);
+      setActiveProjectId(proj.id);
+      setSyncState('synced');
+      void executeProgram(toProjectFileMap(proj), proj.entryFile, engine);
+      appendTerminal('out', `Recovered "${proj.name}" from Google Cloud (rev ${proj.revision}).`);
+      return;
+    }
+
+    if (summary.provider === 'github' && githubUser) {
+      const res = await fetch('/api/workspace/projects', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = await safeParseJsonResponse<{
+        projects?: Array<{
+          id: string;
+          name: string;
+          entryFile: string;
+          activeFile: string;
+          revision: number;
+          updatedAt: number;
+          files: Record<string, { content: string; updatedAt: number }>;
+          githubRepo?: { owner: string; repo: string; branch: string; baseSha?: string };
+        }>;
+      }>(res, '/api/workspace/projects');
+      const match = (data.projects ?? []).find((p) => p.id === summary.id);
+      if (!match) return;
+      const proj = createWorkspaceProject(match.name, match.files, match.entryFile, {
+        id: match.id,
+        activeFile: match.activeFile,
+        revision: match.revision,
+        updatedAt: match.updatedAt,
+        githubRepo: match.githubRepo,
+        dirty: false,
+      });
+      setProjects((prev) => [proj, ...prev.filter((p) => p.id !== proj.id)]);
+      setActiveProjectId(proj.id);
+      setSyncState('synced');
+      void executeProgram(toProjectFileMap(proj), proj.entryFile, engine);
+      appendTerminal('out', `Recovered "${proj.name}" from GitHub Workspace (rev ${proj.revision}).`);
+    }
+  };
+
+  const handleResolveConflict = async (action: 'keep-cloud' | 'overwrite-cloud' | 'save-copy') => {
+    if (action === 'keep-cloud' && pendingConflictProject) {
+      setProjects((prev) =>
+        prev.map((p) => (p.id === pendingConflictProject.id ? pendingConflictProject : p))
+      );
+      setActiveProjectId(pendingConflictProject.id);
+      setSyncConflict(null);
+      setPendingConflictProject(null);
+      setSyncState('synced');
+      void executeProgram(toProjectFileMap(pendingConflictProject), pendingConflictProject.entryFile, engine);
+      return;
+    }
+
+    if (action === 'overwrite-cloud') {
+      setSyncConflict(null);
+      setPendingConflictProject(null);
+      await syncProjectToCloud(activeProject, { forceOverwrite: true });
+      return;
+    }
+
+    if (action === 'save-copy') {
+      const copyProj = createWorkspaceProject(
+        `${activeProject.name} (Local Copy)`,
+        activeProject.files,
+        activeProject.entryFile,
+        {
+          id: sanitizeProjectId(`copy_${Date.now()}`),
+          activeFile: activeFilePath,
+          revision: 0,
+          dirty: true,
+        }
+      );
+      const nextList = pendingConflictProject
+        ? [copyProj, ...projects.map((p) => (p.id === pendingConflictProject.id ? pendingConflictProject : p))]
+        : [copyProj, ...projects];
+      setProjects(nextList);
+      setActiveProjectId(copyProj.id);
+      setSyncConflict(null);
+      setPendingConflictProject(null);
+      await syncProjectToCloud(copyProj, { forceOverwrite: true });
     }
   };
 
@@ -1227,28 +1963,59 @@ export default function App() {
         showFiles={showFiles}
         onToggleFiles={() => setShowFiles((s) => !s)}
         onSaveFile={handleSaveCurrentFile}
-        activeFileName={activeSavedFile?.name ?? null}
+        activeFileName={activeFilePath}
         hasUnsavedChanges={hasUnsavedChanges}
-        savedFilesCount={savedFiles.length}
+        savedFilesCount={Object.keys(activeProject.files).length}
       />
+
+      {activeView === 'workspace' && (
+        <AuthCloudBar
+          googleUser={googleUser}
+          githubUser={githubUser}
+          githubConfigured={githubConfigured}
+          projects={projects}
+          activeProject={activeProject}
+          cloudProjects={cloudProjects}
+          syncState={syncState}
+          syncMessage={syncMessage}
+          syncConflict={syncConflict}
+          onGoogleSignIn={handleGoogleSignIn}
+          onGoogleSignOut={handleGoogleSignOut}
+          onGitHubSignIn={handleGitHubSignIn}
+          onGitHubSignOut={handleGitHubSignOut}
+          onSelectLocalProject={handleSelectLocalProject}
+          onCreateProject={handleCreateProject}
+          onDeleteProject={handleDeleteProject}
+          onSyncNow={async () => {
+            await syncProjectToCloud(activeProject);
+          }}
+          onRecoverCloudProject={handleRecoverCloudProject}
+          onOpenGitHubModal={() => setGitHubModalOpen(true)}
+          onResolveConflict={handleResolveConflict}
+          onDismissConflict={() => setSyncConflict(null)}
+        />
+      )}
 
       {activeView === 'workspace' && (
         <main className="flex flex-col flex-1 min-h-0">
           <div className="flex flex-1 min-h-0">
             {showFiles && (
               <FileExplorer
-                files={savedFiles}
-                activeFileId={activeFileId}
+                projectName={activeProject.name}
+                files={activeProject.files}
+                entryFile={activeProject.entryFile}
+                activeFile={activeFilePath}
+                compiledFiles={liveProjectCompile.compiledFiles}
                 hasUnsavedChanges={hasUnsavedChanges}
                 showCode={showCode}
-                onOpenFile={handleOpenSavedFile}
+                onOpenFile={handleOpenFile}
+                onSetEntryFile={handleSetEntryFile}
                 onSaveCurrent={handleSaveCurrentFile}
-                onSaveAs={(name) => {
-                  saveAsNamedFile(name, source);
-                }}
-                onCreateNew={handleCreateNewFile}
-                onRenameFile={handleRenameSavedFile}
-                onDeleteFile={handleDeleteSavedFile}
+                onCreateFile={handleCreateFile}
+                onCreateFolder={handleCreateFolder}
+                onRenameFile={handleRenameFile}
+                onDeleteFile={handleDeleteFile}
+                onDeleteFolder={handleDeleteFolder}
                 onToggleCode={() => setShowCode((s) => !s)}
                 onClose={() => setShowFiles(false)}
               />
@@ -1284,7 +2051,7 @@ export default function App() {
                 }
                 finalVariables={runResult.execution?.finalVariables ?? []}
                 debugSnapshot={debugSnapshot}
-                activeFileName={activeSavedFile?.name ?? null}
+                activeFileName={activeFilePath}
                 onGuiEvent={handleGuiEvent}
               />
             </div>
@@ -1320,11 +2087,14 @@ export default function App() {
       {activeView === 'guide' && (
         <SyntaxGuide
           onTryCode={(code) => {
-            setActiveFileId(null);
             setSource(code);
             setFocusedLine(null);
             setActiveView('workspace');
-            void executeProgram(code, engine);
+            void executeProgram(
+              { ...toProjectFileMap(activeProject), [activeFilePath]: code },
+              activeProject.entryFile,
+              engine
+            );
           }}
         />
       )}
@@ -1418,7 +2188,7 @@ export default function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!saveDialogName.trim()) return;
-                saveAsNamedFile(saveDialogName, source);
+                saveFileAtPath(saveDialogName, source);
                 setSaveDialogOpen(false);
                 setShowFiles(true);
               }}
@@ -1429,7 +2199,7 @@ export default function App() {
                   htmlFor="save-filename-input"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  File name (accessible in File Explorer)
+                  File path (accessible in File Explorer)
                 </label>
                 <input
                   id="save-filename-input"
@@ -1460,6 +2230,52 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <GitHubModal
+        open={githubModalOpen}
+        project={activeProject}
+        onClose={() => setGitHubModalOpen(false)}
+        onImportComplete={(imported) => {
+          const newProj = createWorkspaceProject(
+            imported.name,
+            imported.files,
+            imported.entryFile,
+            {
+              id: sanitizeProjectId(`gh_${imported.owner}_${imported.repo}`),
+              githubRepo: {
+                owner: imported.owner,
+                repo: imported.repo,
+                branch: imported.branch,
+                baseSha: imported.baseSha,
+              },
+              dirty: true,
+            }
+          );
+          setProjects((prev) => [newProj, ...prev.filter((p) => p.id !== newProj.id)]);
+          setActiveProjectId(newProj.id);
+          setShowFiles(true);
+          setShowCode(true);
+          void executeProgram(toProjectFileMap(newProj), newProj.entryFile, engine);
+          void syncProjectToCloud(newProj, { forceOverwrite: true });
+          appendTerminal(
+            'out',
+            `Imported ${imported.owner}/${imported.repo}@${imported.branch} (${Object.keys(newProj.files).length} files).`
+          );
+        }}
+        onPushSuccess={(updatedLink) => {
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === activeProject.id
+                ? { ...p, githubRepo: updatedLink, dirty: true }
+                : p
+            )
+          );
+          appendTerminal(
+            'out',
+            `Pushed transpiled JavaScript to ${updatedLink.owner}/${updatedLink.repo}@${updatedLink.branch} (${updatedLink.baseSha.slice(0, 7)}).`
+          );
+        }}
+      />
 
       <PopupDialog request={popupRequest} />
     </div>

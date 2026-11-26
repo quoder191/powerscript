@@ -1,10 +1,19 @@
 import {
   compileEasyJS,
+  compileProject,
   runEasyJSAsync,
+  runProjectAsync,
   type CompileResult,
+  type ProjectCompileOptions,
+  type ProjectRunResult,
   type RunResult,
 } from './index.ts';
 import type { ExecuteAsyncOptions, ExecutionResult } from './utils/helpers.ts';
+import {
+  JsonResponseError,
+  safeParseJsonResponse,
+  tryParseJsonResponse,
+} from '../utils/http.ts';
 
 interface CachedSession {
   token: string;
@@ -34,12 +43,7 @@ async function fetchNewSessionToken(): Promise<string> {
   });
 
   if (!res.ok) {
-    let payload: Record<string, unknown> = {};
-    try {
-      payload = (await res.json()) as Record<string, unknown>;
-    } catch {
-      // Ignore parse error
-    }
+    const payload = (await tryParseJsonResponse<Record<string, unknown>>(res)) ?? {};
     const msg =
       typeof payload.error === 'string'
         ? payload.error
@@ -47,7 +51,18 @@ async function fetchNewSessionToken(): Promise<string> {
     throw new ServerHttpRejectionError(res.status, msg, payload);
   }
 
-  const data = (await res.json()) as { token?: unknown; expiresAt?: unknown };
+  let data: { token?: unknown; expiresAt?: unknown };
+  try {
+    data = await safeParseJsonResponse<{ token?: unknown; expiresAt?: unknown }>(
+      res,
+      '/api/auth/session'
+    );
+  } catch (err) {
+    if (err instanceof JsonResponseError) {
+      throw new ServerHttpRejectionError(err.status || 502, err.message);
+    }
+    throw err;
+  }
   if (typeof data.token !== 'string' || !data.token) {
     throw new ServerHttpRejectionError(500, 'Invalid authentication session payload from server.');
   }
@@ -164,11 +179,10 @@ function buildFailClosedRejectionResult(
   };
 }
 
-function requiresInteractiveClientHost(compiled: CompileResult, source: string, options: ExecuteAsyncOptions): boolean {
+function requiresInteractiveClientHost(compiled: CompileResult | ProjectRunResult, source: string, options: ExecuteAsyncOptions): boolean {
   const hasStdin = Array.isArray(options.stdin) && options.stdin.length > 0;
   if (hasStdin) return false;
 
-  // Check if source uses YourGUI interactive DOM or interactive dialogs
   const usesInteractiveDialogs = /\b(alert|confirm|prompt|input)\s*\(/.test(source);
   const usesYourGui =
     /yourgui/.test(source) ||
@@ -183,7 +197,6 @@ export async function runEasyJSServerSandbox(
   source: string,
   options: ExecuteAsyncOptions = {}
 ): Promise<RunResult> {
-  // Pre-compile locally so we always have full AST / token / sourceMap metadata for diagnostics UI
   const localCompiled = compileEasyJS(source, {
     interactiveAsync: true,
     securityPolicy: options.securityPolicy,
@@ -193,8 +206,6 @@ export async function runEasyJSServerSandbox(
     return localCompiled;
   }
 
-  // Interactive YourGUI & blocking popup dialogs require live client-iframe MessageChannel callbacks
-  // after passing the mandatory server-side fail-closed compile & security gate.
   if (requiresInteractiveClientHost(localCompiled, source, options)) {
     try {
       const gateRes = await postJsonAuthenticated('/api/compile', {
@@ -204,12 +215,7 @@ export async function runEasyJSServerSandbox(
       });
 
       if (!gateRes.ok) {
-        let blocked: Record<string, unknown> = {};
-        try {
-          blocked = (await gateRes.json()) as Record<string, unknown>;
-        } catch {
-          // Ignore malformed error body
-        }
+        const blocked = (await tryParseJsonResponse<Record<string, unknown>>(gateRes)) ?? {};
         return buildFailClosedRejectionResult(localCompiled, gateRes.status, blocked as never);
       }
     } catch (err) {
@@ -218,7 +224,6 @@ export async function runEasyJSServerSandbox(
           error: err.message,
         });
       }
-      // Network connectivity failure (offline / local unit runner): fall back to hardened iframe sandbox
     }
     return runEasyJSAsync(source, options);
   }
@@ -230,7 +235,7 @@ export async function runEasyJSServerSandbox(
       securityPolicy: options.securityPolicy,
     });
 
-    const data = (await res.json()) as {
+    const data = await safeParseJsonResponse<{
       success: boolean;
       blocked?: boolean;
       diagnostics?: CompileResult['diagnostics'];
@@ -239,7 +244,7 @@ export async function runEasyJSServerSandbox(
       timings?: CompileResult['timings'];
       execution?: ExecutionResult;
       error?: string;
-    };
+    }>(res, '/api/execute');
 
     if (res.status === 401 || res.status === 403 || data.blocked) {
       return buildFailClosedRejectionResult(localCompiled, res.status, data);
@@ -285,7 +290,125 @@ export async function runEasyJSServerSandbox(
         error: err.message,
       });
     }
-    // Offline fallback: hardened browser iframe / VM sandbox
+    if (err instanceof JsonResponseError) {
+      return buildFailClosedRejectionResult(localCompiled, err.status || 502, {
+        error: err.message,
+      });
+    }
     return runEasyJSAsync(source, options);
+  }
+}
+
+export async function runEasyJSProjectServerSandbox(
+  files: Record<string, string>,
+  entryPath: string,
+  options: ExecuteAsyncOptions & ProjectCompileOptions = {}
+): Promise<ProjectRunResult> {
+  const localCompiled = compileProject(files, entryPath, {
+    ...options,
+    interactiveAsync: true,
+  });
+
+  if (!localCompiled.success || !localCompiled.securityVerdict.approved) {
+    return localCompiled;
+  }
+
+  const allSources = Object.values(files).join('\n');
+  if (requiresInteractiveClientHost(localCompiled, allSources, options) || localCompiled.bundledCode.includes('yourgui')) {
+    try {
+      const gateRes = await postJsonAuthenticated('/api/compile', {
+        files,
+        entryPath,
+        interactiveAsync: true,
+        securityPolicy: options.securityPolicy,
+      });
+
+      if (!gateRes.ok) {
+        const blocked = (await tryParseJsonResponse<Record<string, unknown>>(gateRes)) ?? {};
+        const message =
+          typeof blocked.error === 'string'
+            ? blocked.error
+            : `Server fail-closed security gate rejected execution (HTTP ${gateRes.status}).`;
+        return {
+          ...localCompiled,
+          success: false,
+          bundledCode: '',
+          code: '',
+          execution: { logs: [], pointerEvents: [], durationMs: 0, error: message },
+        };
+      }
+    } catch (err) {
+      if (err instanceof ServerHttpRejectionError) {
+        return {
+          ...localCompiled,
+          success: false,
+          bundledCode: '',
+          code: '',
+          execution: { logs: [], pointerEvents: [], durationMs: 0, error: err.message },
+        };
+      }
+    }
+    return runProjectAsync(files, entryPath, options);
+  }
+
+  try {
+    const res = await postJsonAuthenticated('/api/execute', {
+      files,
+      entryPath,
+      stdin: options.stdin ?? [],
+      securityPolicy: options.securityPolicy,
+    });
+
+    const data = await safeParseJsonResponse<{
+      success: boolean;
+      blocked?: boolean;
+      diagnostics?: ProjectRunResult['diagnostics'];
+      securityVerdict?: ProjectRunResult['securityVerdict'];
+      execution?: ExecutionResult;
+      error?: string;
+    }>(res, '/api/execute');
+
+    if (res.status === 401 || res.status === 403 || data.blocked || !res.ok) {
+      const message = data.error ?? `Server sandbox rejected project execution (HTTP ${res.status}).`;
+      return {
+        ...localCompiled,
+        success: false,
+        diagnostics: data.diagnostics ?? localCompiled.diagnostics,
+        securityVerdict: data.securityVerdict ?? localCompiled.securityVerdict,
+        execution: data.execution ?? {
+          logs: [],
+          pointerEvents: [],
+          durationMs: 0,
+          error: message,
+        },
+      };
+    }
+
+    const execution: ExecutionResult = data.execution ?? {
+      logs: [],
+      pointerEvents: [],
+      durationMs: 0,
+    };
+
+    for (const line of execution.logs) options.onLog?.(line);
+    for (const vis of execution.visualOutputs ?? []) options.onVisual?.(vis);
+    for (const route of execution.registeredRoutes ?? []) options.onServerStart?.(3000, [route]);
+
+    return {
+      ...localCompiled,
+      securityVerdict: data.securityVerdict ?? localCompiled.securityVerdict,
+      execution,
+    };
+  } catch (err) {
+    if (err instanceof ServerHttpRejectionError || err instanceof JsonResponseError) {
+      return {
+        ...localCompiled,
+        success: false,
+        bundledCode: '',
+        code: '',
+        execution: { logs: [], pointerEvents: [], durationMs: 0, error: err.message },
+      };
+    }
+    return runProjectAsync(files, entryPath, options);
   }
 }

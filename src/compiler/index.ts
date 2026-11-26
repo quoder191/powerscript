@@ -729,6 +729,8 @@ export function createEasyJSDebugger(
 
 export { formatEasyJS } from './formatter.ts';
 export { disposeActiveBrowserSandbox } from './utils/helpers.ts';
+export * from './module-fs.ts';
+export * from './module-resolver.ts';
 export {
   SandboxBuilderEngine,
   SANDBOX_SHADOWED_GLOBALS,

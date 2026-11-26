@@ -14,8 +14,17 @@ import {
   ServerConfigurationError,
   signSandboxSessionToken,
 } from '../server.ts';
+import {
+  decryptGitHubSession,
+  encryptGitHubSession,
+  GITHUB_SESSION_COOKIE_NAME,
+  GitHubOAuthStateStore,
+  readGitHubOAuthConfig,
+  ServerWorkspaceStore,
+} from '../server/oauthSession.ts';
 import { compileEasyJS, NetworkPolicyManager } from '../src/compiler/index.ts';
 import { SecurityPolicyManager } from '../src/compiler/security-policy.ts';
+import { JsonResponseError, safeParseJsonResponse } from '../src/utils/http.ts';
 import type { TestCaseResult } from './lexer.test.ts';
 
 function assertTrue(cond: boolean, message: string): void {
@@ -707,6 +716,246 @@ export async function runServerAdversarialTests(): Promise<TestCaseResult[]> {
         } finally {
           await new Promise<void>((resolve) => redirectServer.close(() => resolve()));
         }
+      },
+    },
+    {
+      name: '[10] Enforces AES-256-GCM OAuth token vault, single-use CSRF state, secret non-exposure, and Nothing placeholder handling',
+      fn: async () => {
+        const prevId = process.env.GITHUB_CLIENT_ID;
+        const prevSecret = process.env.GITHUB_CLIENT_SECRET;
+        try {
+          process.env.GITHUB_CLIENT_ID = 'Nothing';
+          process.env.GITHUB_CLIENT_SECRET = 'Nothing';
+          const unsetCfg = readGitHubOAuthConfig();
+          assertTrue(!unsetCfg.configured, 'Nothing placeholder must treat GitHub OAuth as unconfigured');
+
+          const secret = 'test-oauth-master-secret-at-least-32-chars!!';
+          const sealed = encryptGitHubSession(
+            {
+              accessToken: 'gho_super_secret_token_value',
+              scope: 'read:user repo',
+              user: { id: 42, login: 'octocat', name: 'Octo', avatarUrl: '', htmlUrl: '' },
+              iat: Date.now(),
+              exp: Date.now() + 60_000,
+            },
+            secret
+          );
+          assertTrue(!sealed.includes('gho_super_secret_token_value'), 'Sealed cookie must never expose raw OAuth token');
+          const unsealed = decryptGitHubSession(sealed, secret);
+          assertTrue(unsealed?.accessToken === 'gho_super_secret_token_value', 'Valid AES-256-GCM decryption works');
+
+          const tampered = sealed.slice(0, -2) + (sealed.endsWith('aa') ? 'bb' : 'aa');
+          assertTrue(decryptGitHubSession(tampered, secret) === null, 'Tampered GCM ciphertext/tag must be rejected');
+
+          const stateStore = new GitHubOAuthStateStore(secret);
+          const state = stateStore.issue('https://example.com/api/auth/github/callback');
+          const first = stateStore.consume(state);
+          assertTrue(first.valid, 'First state consume succeeds');
+          const replay = stateStore.consume(state);
+          assertTrue(!replay.valid, 'Single-use OAuth state replay must be rejected');
+
+          await withTestServer(
+            { deploymentMode: 'public-playground', allowDegradedOsSandbox: true, sessionSecret: secret },
+            async (baseUrl) => {
+              const provRes = await fetch(`${baseUrl}/api/auth/providers`);
+              const provJson = (await provRes.json()) as { googleEnabled?: boolean; githubConfigured?: boolean };
+              assertTrue(provRes.status === 200 && provJson.googleEnabled === true && provJson.githubConfigured === false, 'Providers endpoint reports independent Google and unconfigured GitHub');
+
+              const urlRes = await fetch(`${baseUrl}/api/auth/github/url`);
+              assertTrue(urlRes.status === 503, 'GitHub OAuth initiation returns 503 cleanly when unconfigured');
+
+              process.env.GITHUB_CLIENT_ID = 'gh_client_test_123';
+              process.env.GITHUB_CLIENT_SECRET = 'gh_secret_never_leak_999';
+              const okUrlRes = await fetch(`${baseUrl}/api/auth/github/url`);
+              const okUrlText = await okUrlRes.text();
+              assertTrue(okUrlRes.status === 200 && okUrlText.includes('https://github.com/login/oauth/authorize'), 'Returns GitHub authorize URL when configured');
+              assertTrue(!okUrlText.includes('gh_secret_never_leak_999'), 'Never exposes GITHUB_CLIENT_SECRET in client response');
+            }
+          );
+        } finally {
+          if (prevId === undefined) delete process.env.GITHUB_CLIENT_ID;
+          else process.env.GITHUB_CLIENT_ID = prevId;
+          if (prevSecret === undefined) delete process.env.GITHUB_CLIENT_SECRET;
+          else process.env.GITHUB_CLIENT_SECRET = prevSecret;
+        }
+      },
+    },
+    {
+      name: '[11] Enforces GitHub cloud workspace authentication, 409 revision conflict detection, path traversal rejection, and token protection',
+      fn: async () => {
+        const tmpWsDir = mkdtempSync(path.join(os.tmpdir(), 'ps-ws-test-'));
+        const secret = 'workspace-test-secret-0123456789abcdef0123';
+        try {
+          const store = new ServerWorkspaceStore(tmpWsDir);
+          const firstSave = store.saveProject(777, {
+            id: 'proj_sync_1',
+            name: 'Cloud App',
+            entryFile: 'src/main.ejs',
+            activeFile: 'src/main.ejs',
+            files: {
+              'src/main.ejs': { content: 'import { hi } from "helper"\nprint(hi())\n' },
+              'src/helper.ejs': { content: 'export fn hi() { return "ok" }\n' },
+            },
+          });
+          assertTrue(firstSave.ok && firstSave.project.revision === 1, 'First workspace save sets revision 1');
+
+          const conflictSave = store.saveProject(777, {
+            id: 'proj_sync_1',
+            name: 'Cloud App',
+            entryFile: 'src/main.ejs',
+            activeFile: 'src/main.ejs',
+            expectedRevision: 99,
+            files: { 'src/main.ejs': { content: 'print(1)' } },
+          });
+          assertTrue(!conflictSave.ok && conflictSave.status === 409 && conflictSave.conflict, 'Stale expectedRevision must return 409 conflict');
+
+          await withTestServer(
+            {
+              deploymentMode: 'public-playground',
+              allowDegradedOsSandbox: true,
+              sessionSecret: secret,
+              workspaceDir: tmpWsDir,
+            },
+            async (baseUrl) => {
+              const unauthRes = await fetch(`${baseUrl}/api/workspace/projects`);
+              assertTrue(unauthRes.status === 401, 'Unauthenticated workspace access must return 401');
+
+              const sealedCookie = encryptGitHubSession(
+                {
+                  accessToken: 'gho_private_backend_only_token',
+                  scope: 'read:user repo',
+                  user: { id: 777, login: 'secuser', name: 'Sec User', avatarUrl: '', htmlUrl: '' },
+                  iat: Date.now(),
+                  exp: Date.now() + 60_000,
+                },
+                secret
+              );
+              const cookieHeader = `${GITHUB_SESSION_COOKIE_NAME}=${encodeURIComponent(sealedCookie)}`;
+
+              const meRes = await fetch(`${baseUrl}/api/auth/github/me`, {
+                headers: { Cookie: cookieHeader },
+              });
+              const meText = await meRes.text();
+              assertTrue(meRes.status === 200 && meText.includes('secuser'), 'Authenticated /me returns profile');
+              assertTrue(!meText.includes('gho_private_backend_only_token'), '/me must NEVER leak raw GitHub access token');
+
+              const listRes = await fetch(`${baseUrl}/api/workspace/projects`, {
+                headers: { Cookie: cookieHeader },
+              });
+              const listJson = (await listRes.json()) as { projects: Array<{ id: string }> };
+              assertTrue(listRes.status === 200 && listJson.projects.some((p) => p.id === 'proj_sync_1'), 'Authenticated user recovers persisted cloud projects');
+
+              const traversalSave = await fetch(`${baseUrl}/api/workspace/projects`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Cookie: cookieHeader,
+                  Origin: baseUrl,
+                },
+                body: JSON.stringify({
+                  id: 'proj_bad',
+                  name: 'Evil',
+                  entryFile: '../escape.ejs',
+                  files: { '../escape.ejs': { content: 'print(1)' } },
+                }),
+              });
+              assertTrue(traversalSave.status === 400, 'Workspace API must reject path traversal in file keys');
+            }
+          );
+        } finally {
+          rmSync(tmpWsDir, { recursive: true, force: true });
+        }
+      },
+    },
+    {
+      name: '[12] Executes multi-file nested projects cleanly in /api/compile and /api/execute sandbox',
+      fn: async () => {
+        await withTestServer(
+          {
+            deploymentMode: 'public-playground',
+            allowDegradedOsSandbox: true,
+          },
+          async (baseUrl) => {
+            const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
+              headers: { Origin: baseUrl },
+            });
+            const { token } = (await sessRes.json()) as { token: string };
+
+            const execRes = await fetch(`${baseUrl}/api/execute`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+                Origin: baseUrl,
+              },
+              body: JSON.stringify({
+                entryPath: 'src/app.ejs',
+                files: {
+                  'src/app.ejs': 'import { tag } from "localMod"\nprint(tag("ok"))',
+                  'src/localMod.ejs': 'export fn tag(s: str) -> str { return "[" + s + "]" }',
+                },
+              }),
+            });
+            const execJson = (await execRes.json()) as {
+              success: boolean;
+              execution?: { logs: string[]; error?: string };
+            };
+            assertTrue(
+              execRes.status === 200 &&
+                execJson.success &&
+                execJson.execution?.logs.join('|') === '[ok]',
+              `Multi-file sandbox execute failed: ${JSON.stringify(execJson)}`
+            );
+          }
+        );
+      },
+    },
+    {
+      name: '[13] Unmatched /api/* routes & invalid JSON return structured JSON (never <!doctype html>) and safeParseJsonResponse guards HTML',
+      fn: async () => {
+        await withTestServer(
+          {
+            deploymentMode: 'public-playground',
+            allowDegradedOsSandbox: true,
+          },
+          async (baseUrl) => {
+            const missRes = await fetch(`${baseUrl}/api/nonexistent/route`);
+            assertTrue(missRes.status === 404, `Expected 404 JSON on unknown /api route, got ${missRes.status}`);
+            const missCt = missRes.headers.get('content-type') || '';
+            assertTrue(missCt.includes('application/json'), `Expected application/json content-type, got ${missCt}`);
+            const missData = await safeParseJsonResponse<{ error?: string }>(missRes, '/api/nonexistent/route');
+            assertTrue(typeof missData.error === 'string' && missData.error.length > 0, 'Expected JSON error message');
+
+            const wrongMethodRes = await fetch(`${baseUrl}/api/auth/session`, { method: 'POST', body: '{}' });
+            assertTrue(wrongMethodRes.status === 404, `Expected 404 JSON on wrong HTTP method for /api, got ${wrongMethodRes.status}`);
+
+            const badJsonRes = await fetch(`${baseUrl}/api/compile`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{broken-json',
+            });
+            assertTrue(badJsonRes.status === 400, `Expected 400 on malformed JSON body, got ${badJsonRes.status}`);
+            const badJsonData = await safeParseJsonResponse<{ error?: string }>(badJsonRes, '/api/compile');
+            assertTrue(badJsonData.error === 'Invalid JSON request body.', `Unexpected bad JSON message: ${JSON.stringify(badJsonData)}`);
+          }
+        );
+
+        const fakeHtmlRes = new Response('<!doctype html><html><body>Fallback</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+        let caughtHtmlError: unknown = null;
+        try {
+          await safeParseJsonResponse(fakeHtmlRes, '/api/test');
+        } catch (err) {
+          caughtHtmlError = err;
+        }
+        assertTrue(
+          caughtHtmlError instanceof JsonResponseError &&
+            caughtHtmlError.isHtml &&
+            !caughtHtmlError.message.includes('Unexpected token'),
+          `Expected JsonResponseError for HTML response, got ${String(caughtHtmlError)}`
+        );
       },
     },
   ];

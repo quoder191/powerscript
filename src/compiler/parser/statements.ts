@@ -6,7 +6,10 @@ import {
   ElifBranch,
   EnumDeclarationNode,
   EnumVariantNode,
+  ExportDeclarationNode,
+  ExportSpecifier,
   FunctionDeclarationNode,
+  ImportNamedSpecifier,
   ImportStatementNode,
   MultiVarDeclarationNode,
   PointerMode,
@@ -32,7 +35,9 @@ export function parseDeclaration(p: Parser): StatementNode | null {
     return parseImportStatement(p);
   }
 
-  const isExported = p.match(TokenType.Export);
+  if (p.match(TokenType.Export)) {
+    return parseExportDeclaration(p);
+  }
 
   if (p.match(TokenType.Class)) {
     return parseClassDeclaration(p);
@@ -47,7 +52,7 @@ export function parseDeclaration(p: Parser): StatementNode | null {
     return parseTraitDeclaration(p);
   }
   if (p.match(TokenType.Fn)) {
-    return parseFunctionDeclaration(p, isExported);
+    return parseFunctionDeclaration(p, false);
   }
   if (p.match(TokenType.Let, TokenType.Var)) {
     return parseVarOrMultiVarDeclaration(p, true);
@@ -249,25 +254,51 @@ function parseBlockStatementInner(
   );
 }
 
+function consumeExportOrImportName(p: Parser, errMsg: string): string {
+  if (p.check(TokenType.Identifier) || p.check(TokenType.Default)) {
+    return p.advance().lexeme;
+  }
+  throw p.error(p.peek(), errMsg);
+}
+
+function parseImportNamedList(p: Parser): ImportNamedSpecifier[] {
+  const specs: ImportNamedSpecifier[] = [];
+  p.skipNewlines();
+  if (!p.check(TokenType.RightBrace)) {
+    do {
+      p.skipNewlines();
+      if (p.check(TokenType.RightBrace)) break;
+      const imported = consumeExportOrImportName(p, 'Expected imported symbol name.');
+      let local = imported;
+      if (p.match(TokenType.As)) {
+        local = p.consume(TokenType.Identifier, "Expected local alias after 'as'.").lexeme;
+      }
+      specs.push({ imported, local });
+      p.skipNewlines();
+    } while (p.match(TokenType.Comma));
+  }
+  p.consume(TokenType.RightBrace, "Expected '}' after import list.");
+  return specs;
+}
+
 function parseImportStatement(p: Parser): ImportStatementNode {
   const start = p.previous();
   let defaultImport: string | undefined;
-  const namedImports: string[] = [];
+  let namedSpecifiers: ImportNamedSpecifier[] = [];
+  let namespaceImport: string | undefined;
   let alias: string | undefined;
   let modulePath = '';
+  let sideEffectOnly = false;
 
   if (p.match(TokenType.LeftBrace)) {
-    p.skipNewlines();
-    if (!p.check(TokenType.RightBrace)) {
-      do {
-        p.skipNewlines();
-        if (p.check(TokenType.RightBrace)) break;
-        namedImports.push(p.consume(TokenType.Identifier, 'Expected imported symbol name.').lexeme);
-        p.skipNewlines();
-      } while (p.match(TokenType.Comma));
-    }
-    p.consume(TokenType.RightBrace, "Expected '}' after import list.");
+    namedSpecifiers = parseImportNamedList(p);
     p.consume(TokenType.From, "Expected 'from' after import list.");
+    const pathTok = p.consume(TokenType.StringLiteral, 'Expected module path string.');
+    modulePath = String(pathTok.literal ?? '');
+  } else if (p.match(TokenType.Star)) {
+    p.consume(TokenType.As, "Expected 'as' after '*' in namespace import.");
+    namespaceImport = p.consume(TokenType.Identifier, "Expected namespace identifier after 'as'.").lexeme;
+    p.consume(TokenType.From, "Expected 'from' after namespace import.");
     const pathTok = p.consume(TokenType.StringLiteral, 'Expected module path string.');
     modulePath = String(pathTok.literal ?? '');
   } else if (p.check(TokenType.StringLiteral)) {
@@ -275,14 +306,28 @@ function parseImportStatement(p: Parser): ImportStatementNode {
     modulePath = String(pathTok.literal ?? '');
     if (p.match(TokenType.As)) {
       alias = p.consume(TokenType.Identifier, "Expected alias name after 'as'.").lexeme;
-    } else {
+    } else if (modulePath.startsWith('stdlib/')) {
       const segs = modulePath.split('/');
       defaultImport = segs[segs.length - 1] || modulePath;
+    } else {
+      sideEffectOnly = true;
     }
   } else {
     const nameTok = p.consume(TokenType.Identifier, 'Expected module or symbol name after import.');
     defaultImport = nameTok.lexeme;
-    if (p.match(TokenType.From)) {
+    if (p.match(TokenType.Comma)) {
+      if (p.match(TokenType.LeftBrace)) {
+        namedSpecifiers = parseImportNamedList(p);
+      } else if (p.match(TokenType.Star)) {
+        p.consume(TokenType.As, "Expected 'as' after '*' in namespace import.");
+        namespaceImport = p.consume(TokenType.Identifier, "Expected namespace identifier after 'as'.").lexeme;
+      } else {
+        throw p.error(p.peek(), "Expected '{ ... }' or '* as name' after comma in import.");
+      }
+      p.consume(TokenType.From, "Expected 'from' after import specifiers.");
+      const pathTok = p.consume(TokenType.StringLiteral, "Expected module path string after 'from'.");
+      modulePath = String(pathTok.literal ?? '');
+    } else if (p.match(TokenType.From)) {
       const pathTok = p.consume(TokenType.StringLiteral, "Expected module path string after 'from'.");
       modulePath = String(pathTok.literal ?? '');
     } else {
@@ -295,11 +340,183 @@ function parseImportStatement(p: Parser): ImportStatementNode {
     kind: 'ImportStatement',
     modulePath,
     defaultImport,
-    namedImports,
+    namedImports: namedSpecifiers.map((s) => s.local),
+    namedSpecifiers: namedSpecifiers.length > 0 ? namedSpecifiers : undefined,
+    namespaceImport,
     alias,
+    sideEffectOnly: sideEffectOnly || undefined,
     line: start.line,
     column: start.column,
   };
+}
+
+function parseExportDeclaration(p: Parser): StatementNode {
+  const start = p.previous();
+
+  // export default ...
+  if (p.match(TokenType.Default)) {
+    if (p.check(TokenType.Fn) && p.peekTokenAt(1).type === TokenType.Identifier) {
+      p.advance();
+      const fnDecl = parseFunctionDeclaration(p, true);
+      return {
+        kind: 'ExportDeclaration',
+        isDefault: true,
+        declaration: fnDecl,
+        line: start.line,
+        column: start.column,
+      } satisfies ExportDeclarationNode;
+    }
+    if (p.match(TokenType.Class)) {
+      const clsDecl = parseClassDeclaration(p);
+      clsDecl.isExported = true;
+      return {
+        kind: 'ExportDeclaration',
+        isDefault: true,
+        declaration: clsDecl,
+        line: start.line,
+        column: start.column,
+      } satisfies ExportDeclarationNode;
+    }
+    if (p.match(TokenType.Struct)) {
+      const stDecl = parseStructDeclaration(p);
+      stDecl.isExported = true;
+      return {
+        kind: 'ExportDeclaration',
+        isDefault: true,
+        declaration: stDecl,
+        line: start.line,
+        column: start.column,
+      } satisfies ExportDeclarationNode;
+    }
+    const expr = p.parseExpr();
+    p.consumeStatementEnd();
+    return {
+      kind: 'ExportDeclaration',
+      isDefault: true,
+      defaultExpression: expr,
+      line: start.line,
+      column: start.column,
+    } satisfies ExportDeclarationNode;
+  }
+
+  // export * [as ns] from "mod"
+  if (p.match(TokenType.Star)) {
+    let exportAllAlias: string | undefined;
+    if (p.match(TokenType.As)) {
+      exportAllAlias = p.consume(TokenType.Identifier, "Expected namespace identifier after 'as'.").lexeme;
+    }
+    p.consume(TokenType.From, "Expected 'from' after 'export *'.");
+    const pathTok = p.consume(TokenType.StringLiteral, 'Expected module path string.');
+    p.consumeStatementEnd();
+    return {
+      kind: 'ExportDeclaration',
+      exportAll: true,
+      exportAllAlias,
+      source: String(pathTok.literal ?? ''),
+      line: start.line,
+      column: start.column,
+    } satisfies ExportDeclarationNode;
+  }
+
+  // export { a, b as c } [from "mod"]
+  if (p.match(TokenType.LeftBrace)) {
+    const specifiers: ExportSpecifier[] = [];
+    p.skipNewlines();
+    if (!p.check(TokenType.RightBrace)) {
+      do {
+        p.skipNewlines();
+        if (p.check(TokenType.RightBrace)) break;
+        const local = consumeExportOrImportName(p, 'Expected exported symbol name.');
+        let exported = local;
+        if (p.match(TokenType.As)) {
+          exported = consumeExportOrImportName(p, "Expected export alias name after 'as'.");
+        }
+        specifiers.push({ local, exported });
+        p.skipNewlines();
+      } while (p.match(TokenType.Comma));
+    }
+    p.consume(TokenType.RightBrace, "Expected '}' after export list.");
+    let source: string | undefined;
+    if (p.match(TokenType.From)) {
+      const pathTok = p.consume(TokenType.StringLiteral, 'Expected module path string.');
+      source = String(pathTok.literal ?? '');
+    }
+    p.consumeStatementEnd();
+    return {
+      kind: 'ExportDeclaration',
+      specifiers,
+      source,
+      line: start.line,
+      column: start.column,
+    } satisfies ExportDeclarationNode;
+  }
+
+  // export fn / class / struct / enum / trait / let / var / const / typed / bare assignment
+  if (p.match(TokenType.Fn)) {
+    return parseFunctionDeclaration(p, true);
+  }
+  if (p.match(TokenType.Class)) {
+    const cls = parseClassDeclaration(p);
+    cls.isExported = true;
+    return cls;
+  }
+  if (p.match(TokenType.Struct)) {
+    const st = parseStructDeclaration(p);
+    st.isExported = true;
+    return st;
+  }
+  if (p.match(TokenType.Enum)) {
+    const en = parseEnumDeclaration(p);
+    en.isExported = true;
+    return en;
+  }
+  if (p.match(TokenType.Trait)) {
+    const tr = parseTraitDeclaration(p);
+    tr.isExported = true;
+    return tr;
+  }
+  if (p.match(TokenType.Let, TokenType.Var)) {
+    const decl = parseVarOrMultiVarDeclaration(p, true);
+    decl.isExported = true;
+    return decl;
+  }
+  if (looksLikeCppTypedDecl(p)) {
+    const decl = parseTypeFirstVarDeclaration(p);
+    decl.isExported = true;
+    return decl;
+  }
+  if (p.match(TokenType.Const)) {
+    const decl = parseVarOrMultiVarDeclaration(p, false);
+    decl.isExported = true;
+    return decl;
+  }
+  if (
+    p.check(TokenType.Identifier) &&
+    BUILTIN_TYPES.has(p.peek().lexeme) &&
+    (p.checkNext(TokenType.Identifier) || p.checkNext(TokenType.Less))
+  ) {
+    const decl = parseTypeFirstVarDeclaration(p);
+    decl.isExported = true;
+    return decl;
+  }
+  if (
+    (p.check(TokenType.Own) || p.check(TokenType.Ref) || p.check(TokenType.Shared)) &&
+    p.checkNext(TokenType.Identifier)
+  ) {
+    const modeToken = p.advance();
+    const pointerMode = modeToken.lexeme as PointerMode;
+    const decl = parseVarDeclaration(p, pointerMode !== 'ref', pointerMode, modeToken.line, modeToken.column);
+    decl.isExported = true;
+    return decl;
+  }
+  // Bare exported assignment: `export PI = 3.14`
+  if (p.check(TokenType.Identifier) && p.checkNext(TokenType.Assign)) {
+    const decl = parseVarDeclaration(p, true, undefined, start.line, start.column);
+    decl.isExported = true;
+    return decl;
+  }
+
+  throw p.error(p.peek(), `Unexpected token '${p.peek().lexeme || p.peek().type}' after 'export'.`);
 }
 
 function parseVarOrMultiVarDeclaration(
