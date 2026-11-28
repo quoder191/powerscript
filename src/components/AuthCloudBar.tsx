@@ -43,6 +43,7 @@ interface AuthCloudBarProps {
   googleUser: User | null;
   githubUser: GitHubUserSummary | null;
   githubConfigured: boolean;
+  githubConfigError?: string | null;
   projects: WorkspaceProject[];
   activeProject: WorkspaceProject;
   cloudProjects: CloudProjectSummary[];
@@ -59,6 +60,7 @@ interface AuthCloudBarProps {
   onSyncNow: () => Promise<void>;
   onRecoverCloudProject: (summary: CloudProjectSummary) => Promise<void>;
   onOpenGitHubModal: () => void;
+  onOpenGitHubSetupModal?: () => void;
   onResolveConflict: (action: 'keep-cloud' | 'overwrite-cloud' | 'save-copy') => Promise<void>;
   onDismissConflict: () => void;
 }
@@ -67,6 +69,7 @@ export function AuthCloudBar({
   googleUser,
   githubUser,
   githubConfigured,
+  githubConfigError,
   projects,
   activeProject,
   cloudProjects,
@@ -83,6 +86,7 @@ export function AuthCloudBar({
   onSyncNow,
   onRecoverCloudProject,
   onOpenGitHubModal,
+  onOpenGitHubSetupModal,
   onResolveConflict,
   onDismissConflict,
 }: AuthCloudBarProps) {
@@ -121,7 +125,11 @@ export function AuthCloudBar({
     try {
       await onGitHubSignIn();
     } catch (err) {
-      setAuthNotice(err instanceof Error ? err.message : 'GitHub sign-in failed.');
+      const msg = err instanceof Error ? err.message : 'GitHub sign-in failed.';
+      setAuthNotice(msg);
+      if (!githubConfigured || githubConfigError) {
+        onOpenGitHubSetupModal?.();
+      }
     } finally {
       setAuthBusy(null);
     }
@@ -429,20 +437,32 @@ export function AuthCloudBar({
             </button>
           </div>
         ) : (
-          <button
-            type="button"
-            onClick={() => void handleGitHubClick()}
-            disabled={authBusy === 'github'}
-            title={
-              githubConfigured
-                ? 'Connect GitHub to import repos and push transpiled JS'
-                : 'Requires GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET on server'
-            }
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-slate-900 dark:bg-slate-800 text-white border border-slate-700 hover:bg-slate-800 dark:hover:bg-slate-700 rounded-md cursor-pointer disabled:opacity-60"
-          >
-            <FolderGit2 className="w-3.5 h-3.5" />
-            {authBusy === 'github' ? 'Connecting...' : 'Sign in with GitHub'}
-          </button>
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleGitHubClick()}
+              disabled={authBusy === 'github'}
+              title={
+                githubConfigured
+                  ? 'Connect GitHub to import repos and push transpiled JS'
+                  : githubConfigError || 'Requires GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET on server'
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-slate-900 dark:bg-slate-800 text-white border border-slate-700 hover:bg-slate-800 dark:hover:bg-slate-700 rounded-md cursor-pointer disabled:opacity-60"
+            >
+              <FolderGit2 className="w-3.5 h-3.5" />
+              {authBusy === 'github' ? 'Connecting...' : 'Sign in with GitHub'}
+            </button>
+            {(!githubConfigured || Boolean(githubConfigError)) && onOpenGitHubSetupModal && (
+              <button
+                type="button"
+                onClick={onOpenGitHubSetupModal}
+                className="px-2 py-1 text-[11px] font-medium bg-amber-100 hover:bg-amber-200 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/80 rounded border border-amber-300 dark:border-amber-800 cursor-pointer"
+                title="Configure GitHub OAuth Application (Fix 404)"
+              >
+                OAuth Setup
+              </button>
+            )}
+          </div>
         )}
       </div>
 

@@ -98,6 +98,8 @@ const STDLIB_RETURN_TYPES: Record<string, string> = {
   clamp: 'number',
   sum: 'number',
   avg: 'number',
+  ord: 'int',
+  chr: 'string',
   contains: 'boolean',
   confirm: 'boolean',
   writeFile: 'boolean',
@@ -1463,7 +1465,33 @@ export class TypeChecker {
             }
           }
           if (objType === 'string') {
-            if (['upper', 'uppercase', 'lower', 'lowercase', 'trim', 'replace'].includes(expr.callee.property)) {
+            if (['upper', 'uppercase', 'lower', 'lowercase', 'trim', 'replace', 'reverse', 'slice', 'substring', 'charAt', 'repeat', 'padStart', 'padEnd', 'toStr'].includes(expr.callee.property)) {
+              return 'string';
+            }
+            if (['charCodeAt', 'indexOf', 'lastIndexOf', 'len', 'length', 'size', 'toInt'].includes(expr.callee.property)) {
+              return 'int';
+            }
+            if (['startsWith', 'endsWith', 'contains', 'has', 'isEmpty'].includes(expr.callee.property)) {
+              return 'boolean';
+            }
+            if (['split', 'chars'].includes(expr.callee.property)) {
+              return 'array';
+            }
+            if (expr.callee.property === 'toFloat') {
+              return 'float';
+            }
+          }
+          if (objType === 'array') {
+            if (['slice', 'concat', 'flat', 'reverse', 'unique', 'sort', 'sortDesc', 'filter', 'map', 'clone', 'push', 'append', 'prepend', 'clear', 'shuffle', 'insert'].includes(expr.callee.property)) {
+              return 'array';
+            }
+            if (['len', 'length', 'size', 'indexOf', 'lastIndexOf', 'findIndex', 'unshift'].includes(expr.callee.property)) {
+              return 'int';
+            }
+            if (['contains', 'has', 'isEmpty', 'every', 'some', 'remove'].includes(expr.callee.property)) {
+              return 'boolean';
+            }
+            if (expr.callee.property === 'join') {
               return 'string';
             }
           }

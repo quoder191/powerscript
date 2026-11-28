@@ -110,6 +110,8 @@ const STDLIB_RETURN_TYPES: Record<string, string> = {
   clamp: 'number',
   sum: 'number',
   avg: 'number',
+  ord: 'int',
+  chr: 'string',
 
   contains: 'boolean',
   confirm: 'boolean',

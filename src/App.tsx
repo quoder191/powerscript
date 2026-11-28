@@ -30,6 +30,7 @@ import { Console, type TerminalEntry } from './components/Console.tsx';
 import { Editor } from './components/Editor.tsx';
 import { FileExplorer } from './components/FileExplorer.tsx';
 import { GitHubModal } from './components/GitHubModal.tsx';
+import { GitHubSetupModal } from './components/GitHubSetupModal.tsx';
 import { Output } from './components/Output.tsx';
 import { PopupDialog, type PopupRequest } from './components/PopupDialog.tsx';
 import { SyntaxGuide } from './components/SyntaxGuide.tsx';
@@ -579,6 +580,9 @@ export default function App() {
   const [syncConflict, setSyncConflict] = useState<SyncConflictInfo | null>(null);
   const [pendingConflictProject, setPendingConflictProject] = useState<WorkspaceProject | null>(null);
   const [githubModalOpen, setGitHubModalOpen] = useState(false);
+  const [gitHubSetupModalOpen, setGitHubSetupModalOpen] = useState(false);
+  const [gitHubConfigError, setGitHubConfigError] = useState<string | null>(null);
+  const [gitHubSuggestedCallbackUrl, setGitHubSuggestedCallbackUrl] = useState<string>('');
 
   const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESETS[0].id);
   const [engine, setEngine] = useState<ExecutionEngine>('server-sandbox');
@@ -948,8 +952,16 @@ export default function App() {
           fetch('/api/auth/github/me', { credentials: 'same-origin' }),
         ]);
         if (provRes.ok) {
-          const provData = await tryParseJsonResponse<{ githubConfigured?: boolean }>(provRes);
-          if (provData) setGitHubConfigured(Boolean(provData.githubConfigured));
+          const provData = await tryParseJsonResponse<{
+            githubConfigured?: boolean;
+            githubConfigError?: string | null;
+            suggestedCallbackUrl?: string;
+          }>(provRes);
+          if (provData) {
+            setGitHubConfigured(Boolean(provData.githubConfigured));
+            if (provData.githubConfigError) setGitHubConfigError(provData.githubConfigError);
+            if (provData.suggestedCallbackUrl) setGitHubSuggestedCallbackUrl(provData.suggestedCallbackUrl);
+          }
         }
         if (meRes.ok) {
           const meData = await tryParseJsonResponse<{
@@ -1771,11 +1783,18 @@ export default function App() {
 
   const handleGitHubSignIn = async () => {
     const res = await fetch('/api/auth/github/url', { credentials: 'same-origin' });
-    const data = await safeParseJsonResponse<{ url?: string; error?: string }>(
-      res,
-      '/api/auth/github/url'
-    );
+    const data = await safeParseJsonResponse<{
+      url?: string;
+      error?: string;
+      configError?: string | null;
+      suggestedCallbackUrl?: string;
+    }>(res, '/api/auth/github/url');
     if (!res.ok || !data.url) {
+      if (data.configError || !githubConfigured) {
+        if (data.configError) setGitHubConfigError(data.configError);
+        if (data.suggestedCallbackUrl) setGitHubSuggestedCallbackUrl(data.suggestedCallbackUrl);
+        setGitHubSetupModalOpen(true);
+      }
       throw new Error(data.error || 'GitHub OAuth is not available.');
     }
     const popup = window.open(
@@ -1973,6 +1992,7 @@ export default function App() {
           googleUser={googleUser}
           githubUser={githubUser}
           githubConfigured={githubConfigured}
+          githubConfigError={gitHubConfigError}
           projects={projects}
           activeProject={activeProject}
           cloudProjects={cloudProjects}
@@ -1991,6 +2011,7 @@ export default function App() {
           }}
           onRecoverCloudProject={handleRecoverCloudProject}
           onOpenGitHubModal={() => setGitHubModalOpen(true)}
+          onOpenGitHubSetupModal={() => setGitHubSetupModalOpen(true)}
           onResolveConflict={handleResolveConflict}
           onDismissConflict={() => setSyncConflict(null)}
         />
@@ -2275,6 +2296,13 @@ export default function App() {
             `Pushed transpiled JavaScript to ${updatedLink.owner}/${updatedLink.repo}@${updatedLink.branch} (${updatedLink.baseSha.slice(0, 7)}).`
           );
         }}
+      />
+
+      <GitHubSetupModal
+        open={gitHubSetupModalOpen}
+        onClose={() => setGitHubSetupModalOpen(false)}
+        configError={gitHubConfigError}
+        suggestedCallbackUrl={gitHubSuggestedCallbackUrl}
       />
 
       <PopupDialog request={popupRequest} />

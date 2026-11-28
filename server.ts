@@ -1466,6 +1466,7 @@ export interface SandboxServerAppOptions {
   apiKey?: string;
   enforceIpBinding?: boolean;
   workspaceDir?: string;
+  stateStoreDir?: string;
 }
 
 export function createSandboxServerApp(options: SandboxServerAppOptions = {}): Express {
@@ -1807,7 +1808,10 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
 
   app.use((req, res, next) => {
     const isOAuthCallback =
-      req.path === '/api/auth/github/callback' || req.path === '/api/auth/github/callback/';
+      req.path === '/api/auth/github/callback' ||
+      req.path === '/api/auth/github/callback/' ||
+      req.path === '/api/auth/callback/github' ||
+      req.path === '/api/auth/callback/github/';
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     if (isOAuthCallback) {
@@ -1828,7 +1832,7 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
     next();
   });
 
-  const githubOAuthStates = new GitHubOAuthStateStore(sessionSecret);
+  const githubOAuthStates = new GitHubOAuthStateStore(sessionSecret, options.stateStoreDir);
   const workspaceStore = new ServerWorkspaceStore(options.workspaceDir);
   const oauthRateLimiter = new SlidingWindowRateLimiter(RATE_WINDOW_MS, 40);
 
@@ -1873,11 +1877,14 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
     return { session, client: resolvedClient };
   };
 
-  app.get('/api/auth/providers', (_req: Request, res: Response) => {
+  app.get('/api/auth/providers', (req: Request, res: Response) => {
     const gh = readGitHubOAuthConfig();
+    const suggestedCallbackUrl = resolveGitHubRedirectUri(req.headers.host, true);
     res.json({
       googleEnabled: true,
       githubConfigured: gh.configured,
+      githubConfigError: gh.configError || null,
+      suggestedCallbackUrl,
       githubScopes: ['read:user', 'repo'],
     });
   });
@@ -1894,17 +1901,23 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
     }
 
     const gh = readGitHubOAuthConfig();
+    const isHttps = isCookieHttps(req, resolvedClient.trustedProxyUsed);
+    const redirectUri = resolveGitHubRedirectUri(req.headers.host, isHttps);
+
     if (!gh.configured) {
       res.status(503).json({
         error:
+          gh.configError ||
           'GitHub OAuth is not configured on the server (set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET). Google sign-in remains active independently.',
+        configError: gh.configError || null,
+        suggestedCallbackUrl: redirectUri,
       });
       return;
     }
 
-    const isHttps = isCookieHttps(req, resolvedClient.trustedProxyUsed);
-    const redirectUri = resolveGitHubRedirectUri(req.headers.host, isHttps);
-    const state = githubOAuthStates.issue(redirectUri);
+    const codeVerifier = randomBytes(32).toString('base64url');
+    const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+    const state = githubOAuthStates.issue(redirectUri, codeVerifier);
 
     const params = new URLSearchParams({
       client_id: gh.clientId,
@@ -1912,6 +1925,8 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
       scope: 'read:user repo',
       state,
       allow_signup: 'true',
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
     });
 
     res.json({
@@ -1921,7 +1936,12 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
   });
 
   app.get(
-    ['/api/auth/github/callback', '/api/auth/github/callback/'],
+    [
+      '/api/auth/github/callback',
+      '/api/auth/github/callback/',
+      '/api/auth/callback/github',
+      '/api/auth/callback/github/',
+    ],
     asyncRoute(async (req: Request, res: Response) => {
     const resolvedClient = resolveProxyOrReject(req, res);
     if (!resolvedClient) return;
@@ -1993,7 +2013,8 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
         gh.clientId,
         gh.clientSecret,
         code,
-        stateCheck.redirectUri
+        stateCheck.redirectUri,
+        stateCheck.codeVerifier
       );
       const user = await fetchGitHubProfile(tokenResult.accessToken);
       const now = Date.now();
@@ -2637,12 +2658,12 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
       return;
     }
 
-    // Fail closed in private production mode when required OS sandbox controls are unavailable
-    if (deploymentMode === 'production-private' && !osCapabilities.enforced && !allowDegradedOsSandbox) {
+    // Fail closed when required OS sandbox controls are unavailable
+    if (!osCapabilities.enforced && !allowDegradedOsSandbox) {
       res.status(503).json({
         success: false,
         blocked: true,
-        error: `SecurityError: OS-level sandbox isolation unavailable on this host (${osCapabilities.unavailableControls.join(', ')}). Refusing execution in production-private mode.`,
+        error: `SecurityError: OS-level sandbox isolation unavailable on this host (${osCapabilities.unavailableControls.join(', ')}). Refusing execution without OS container isolation. Set POWERSCRIPT_ALLOW_DEGRADED_SANDBOX=true to permit degraded local development.`,
       });
       return;
     }

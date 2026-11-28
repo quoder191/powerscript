@@ -30,6 +30,7 @@ import { CapabilitySecurityManager } from './capability-security.ts';
 import { SecurityAnalyzer, type SecurityAnalyzerResult } from './security-analyzer.ts';
 import { SecurityPolicyManager, type PartialCompilerSecurityPolicy } from './security-policy.ts';
 import { buildRuntimePrelude } from './stdlib/index.ts';
+import { resolveNativeStdlib } from './stdlib/native/index.ts';
 import { transform } from './transformer/transformer.ts';
 import { TypeChecker } from './type-checker.ts';
 import { DiagnosticSeverity as SecurityDiagnosticSeverity } from './types.ts';
@@ -141,7 +142,6 @@ const BUILTIN_STDLIB_KEYS = new Set([
   'stdlib/yourgui',
   'yourgui',
   'validator',
-  'stats',
   'csv',
   'colors',
 ]);
@@ -243,7 +243,7 @@ export function resolveModuleSpecifier(
     };
   }
 
-  // 1. Explicit stdlib/* built-in modules
+  // 1. Explicit stdlib/* built-in and native PowerScript modules
   if (specifier.startsWith('stdlib/')) {
     if (BUILTIN_STDLIB_KEYS.has(specifier)) {
       return {
@@ -251,6 +251,18 @@ export function resolveModuleSpecifier(
         specifier,
         builtinKey: specifier,
         esmSpecifier: specifier,
+      };
+    }
+    const nativeSpec = resolveNativeStdlib(specifier);
+    if (nativeSpec) {
+      return {
+        kind: 'local',
+        specifier,
+        resolvedPath: nativeSpec.virtualPath,
+        esmSpecifier: toRelativeEsmSpecifier(
+          toJsOutputPath(fromFile),
+          toJsOutputPath(nativeSpec.virtualPath)
+        ),
       };
     }
     return {
@@ -335,7 +347,7 @@ export function resolveModuleSpecifier(
     }
   }
 
-  // 6. Built-in short aliases (yourgui, validator, stats, csv, colors)
+  // 6. Built-in short aliases (yourgui, validator, csv, colors) and native PowerScript stdlib short aliases
   if (BUILTIN_STDLIB_KEYS.has(specifier) || BUILTIN_STDLIB_KEYS.has(`stdlib/${specifier}`)) {
     const builtinKey = BUILTIN_STDLIB_KEYS.has(specifier) ? specifier : `stdlib/${specifier}`;
     return {
@@ -343,6 +355,18 @@ export function resolveModuleSpecifier(
       specifier,
       builtinKey,
       esmSpecifier: specifier,
+    };
+  }
+  const nativeAlias = resolveNativeStdlib(specifier);
+  if (nativeAlias) {
+    return {
+      kind: 'local',
+      specifier,
+      resolvedPath: nativeAlias.virtualPath,
+      esmSpecifier: toRelativeEsmSpecifier(
+        toJsOutputPath(fromFile),
+        toJsOutputPath(nativeAlias.virtualPath)
+      ),
     };
   }
 
@@ -552,7 +576,7 @@ export function compileProject(
     const existing = parsedCache.get(filePath);
     if (existing) return existing;
 
-    const source = normalizedFiles.get(filePath) ?? '';
+    const source = normalizedFiles.get(filePath) ?? (resolveNativeStdlib(filePath)?.source ?? '');
     const ext = getFileExtension(filePath);
     const jsOutputPath = toJsOutputPath(filePath);
 
@@ -1082,7 +1106,7 @@ export async function runProjectInterpreted(
   }
 
   for (const modPath of compiled.compileOrder) {
-    const src = normalizedFiles.get(modPath) ?? '';
+    const src = normalizedFiles.get(modPath) ?? (resolveNativeStdlib(modPath)?.source ?? '');
     if (getFileExtension(modPath) === '.json') {
       try {
         jsonModules[modPath] = src.trim() ? JSON.parse(src) : {};

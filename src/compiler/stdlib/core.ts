@@ -54,4 +54,17 @@ export const CORE_STDLIB_SOURCE = `
     if (b === undefined) return Math.floor(Math.random() * (a + 1));
     return Math.floor(Math.random() * (b - a + 1)) + a;
   };
+
+  const ord = (ch) => {
+    const s = String(ch ?? "");
+    return s.length > 0 ? s.charCodeAt(0) : -1;
+  };
+
+  const chr = (code) => {
+    const n = Math.trunc(Number(code));
+    if (!Number.isFinite(n) || n < 0 || n > 0x10ffff) {
+      throw new Error(\`ValueError: chr() code point out of range: \${code}\`);
+    }
+    return String.fromCodePoint(n);
+  };
 `;

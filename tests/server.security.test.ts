@@ -19,7 +19,9 @@ import {
   encryptGitHubSession,
   GITHUB_SESSION_COOKIE_NAME,
   GitHubOAuthStateStore,
+  isValidGitHubClientId,
   readGitHubOAuthConfig,
+  resolveGitHubRedirectUri,
   ServerWorkspaceStore,
 } from '../server/oauthSession.ts';
 import { compileEasyJS, NetworkPolicyManager } from '../src/compiler/index.ts';
@@ -956,6 +958,163 @@ export async function runServerAdversarialTests(): Promise<TestCaseResult[]> {
             !caughtHtmlError.message.includes('Unexpected token'),
           `Expected JsonResponseError for HTML response, got ${String(caughtHtmlError)}`
         );
+      },
+    },
+    {
+      name: '[14] Multi-instance shared OAuth state storage, single-use atomic consumption, and PKCE challenge verification',
+      fn: async () => {
+        const tmpStateDir = mkdtempSync(path.join(os.tmpdir(), 'ps-oauth-state-test-'));
+        const secret = 'shared-oauth-state-test-secret-0123456789';
+        try {
+          // Instance 1 creates and issues state with PKCE code_verifier
+          const instance1 = new GitHubOAuthStateStore(secret, tmpStateDir);
+          const redirectUri = 'https://example.com/api/auth/github/callback';
+          const codeVerifier = 'custom-pkce-verifier-test-12345678901234567890';
+          const stateToken = instance1.issue(redirectUri, codeVerifier);
+
+          // Instance 2 (simulating another worker/container sharing the state directory) consumes it
+          const instance2 = new GitHubOAuthStateStore(secret, tmpStateDir);
+          const firstConsume = instance2.consume(stateToken);
+          assertTrue(firstConsume.valid, 'Second instance successfully consumes state token issued by first instance');
+          if (firstConsume.valid) {
+            assertTrue(firstConsume.redirectUri === redirectUri, 'Redirect URI matches');
+            assertTrue(firstConsume.codeVerifier === codeVerifier, 'PKCE codeVerifier matches');
+          }
+
+          // Single-use replay protection: Instance 1 or 2 attempting to consume again MUST fail
+          const replayConsume = instance1.consume(stateToken);
+          assertTrue(!replayConsume.valid, 'Replay of already-consumed state token must be rejected');
+        } finally {
+          rmSync(tmpStateDir, { recursive: true, force: true });
+        }
+      },
+    },
+    {
+      name: '[15] Expired GitHub session decryption returns null, forged state signature is rejected, and sandbox fails closed without isolation',
+      fn: async () => {
+        const secret = 'session-crypt-test-secret-0123456789abcdef';
+        // 1. Expired session token
+        const expiredSealed = encryptGitHubSession(
+          {
+            accessToken: 'gho_expired_token',
+            scope: 'read:user',
+            user: { id: 101, login: 'olduser', name: 'Old User', avatarUrl: '', htmlUrl: '' },
+            iat: Date.now() - 100_000,
+            exp: Date.now() - 10_000, // expired 10s ago
+          },
+          secret
+        );
+        const decryptedExpired = decryptGitHubSession(expiredSealed, secret);
+        assertTrue(decryptedExpired === null, 'decryptGitHubSession must return null for expired sessions');
+
+        // 2. Tampered session ciphertext
+        const parts = expiredSealed.split('.');
+        parts[2] = Buffer.from('corrupted-ciphertext').toString('base64url');
+        const tamperedDecrypted = decryptGitHubSession(parts.join('.'), secret);
+        assertTrue(tamperedDecrypted === null, 'Tampered AES-256-GCM ciphertext must fail auth tag check and return null');
+
+        // 3. Forged state token signature
+        const stateStore = new GitHubOAuthStateStore(secret);
+        const validState = stateStore.issue('https://example.com/callback');
+        const [payload, sig] = validState.split('.');
+        const forgedSig = Buffer.from(sig, 'base64url').reverse().toString('base64url');
+        const forgedCheck = stateStore.consume(`${payload}.${forgedSig}`);
+        assertTrue(!forgedCheck.valid, 'Forged state signature must be rejected');
+
+        // 4. Sandbox fails closed when OS isolation is unavailable and allowDegraded is false
+        await withTestServer(
+          {
+            deploymentMode: 'production-private',
+            apiKey: 'test-private-api-key-1234567890',
+            allowDegradedOsSandbox: false,
+            osCapabilitiesOverride: {
+              enforced: false,
+              platform: 'linux',
+              isRootUid: false,
+              workerBundleReady: false,
+              nodePermissionFlag: false,
+              prlimitAvailable: false,
+              unshareNamespacesAvailable: false,
+              networkNamespaceIsolated: false,
+              mountRoTmpfsAvailable: false,
+              unprivilegedUidDropAvailable: false,
+              enforcedWorkerUid: null,
+              seccompBpfFilter: false,
+              chrootSyscall: false,
+              unavailableControls: ['unshare', 'prlimit', 'setpriv'],
+            },
+          },
+          async (baseUrl) => {
+            const privateKey = 'test-private-api-key-1234567890';
+            const execRes = await fetch(`${baseUrl}/api/execute`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-API-Key': privateKey,
+                'X-Request-Nonce': 'test-nonce-fail-closed-1',
+                'X-Request-Timestamp': String(Date.now()),
+              },
+              body: JSON.stringify({ source: 'print(1)' }),
+            });
+            assertTrue(
+              execRes.status === 503,
+              `Server must fail closed with 503 when OS sandbox is unavailable, got ${execRes.status}`
+            );
+            const execData = (await execRes.json()) as { error?: string };
+            assertTrue(
+              Boolean(execData.error?.includes('OS-level sandbox isolation unavailable')),
+              `Expected clear security rejection error, got: ${JSON.stringify(execData)}`
+            );
+          }
+        );
+      },
+    },
+    {
+      name: '[GitHub OAuth] Validates OAuth client ID format, rejects usernames/names (preventing GitHub 404s), and sanitizes redirect URIs',
+      fn: async () => {
+        // 1. Client ID format validation
+        assertTrue(!isValidGitHubClientId('Shaurya'), 'Must reject short username "Shaurya"');
+        assertTrue(!isValidGitHubClientId('admin'), 'Must reject generic usernames');
+        assertTrue(!isValidGitHubClientId(''), 'Must reject empty client ID');
+        assertTrue(isValidGitHubClientId('Ov23liAbCdEfGh123456'), 'Must accept standard 20-char GitHub App client ID');
+        assertTrue(isValidGitHubClientId('1234567890abcdef1234'), 'Must accept standard 20-char hex client ID');
+
+        // 2. Redirect URI sanitization (reject unroutable *.ai.studio placeholders)
+        const origAppUrl = process.env.APP_URL;
+        const origRedirectEnv = process.env.GITHUB_OAUTH_REDIRECT_URI;
+        try {
+          process.env.APP_URL = 'https://ais-dev-test.run.app';
+          process.env.GITHUB_OAUTH_REDIRECT_URI = 'https://powerscript.ai.studio/api/auth/callback/github';
+          const resolved = resolveGitHubRedirectUri('localhost:3000', true);
+          assertTrue(
+            !resolved.includes('powerscript.ai.studio'),
+            'Must ignore unroutable powerscript.ai.studio placeholder'
+          );
+          assertTrue(
+            resolved === 'https://ais-dev-test.run.app/api/auth/github/callback',
+            `Expected fallback to APP_URL, got ${resolved}`
+          );
+        } finally {
+          process.env.APP_URL = origAppUrl;
+          process.env.GITHUB_OAUTH_REDIRECT_URI = origRedirectEnv;
+        }
+
+        // 3. /api/auth/github/url fails gracefully with 503 and actionable guidance when client ID is a username
+        const origClientId = process.env.GITHUB_CLIENT_ID;
+        const origClientSecret = process.env.GITHUB_CLIENT_SECRET;
+        try {
+          process.env.GITHUB_CLIENT_ID = 'Shaurya';
+          process.env.GITHUB_CLIENT_SECRET = 'Shaurya';
+          const ghCfg = readGitHubOAuthConfig();
+          assertTrue(!ghCfg.configured, 'Configured flag must be false when client ID is a username');
+          assertTrue(
+            Boolean(ghCfg.configError?.includes('username')),
+            'Config error must explain that GITHUB_CLIENT_ID appears to be a username'
+          );
+        } finally {
+          process.env.GITHUB_CLIENT_ID = origClientId;
+          process.env.GITHUB_CLIENT_SECRET = origClientSecret;
+        }
       },
     },
   ];

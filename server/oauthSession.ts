@@ -14,6 +14,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const GITHUB_SESSION_COOKIE_NAME = 'ps_gh_sess';
@@ -55,6 +56,7 @@ export interface GitHubOAuthConfig {
   configured: boolean;
   clientId: string;
   clientSecret: string;
+  configError?: string;
 }
 
 export interface GitHubRepoSummary {
@@ -123,11 +125,37 @@ function readCleanSecretEnv(raw: string | undefined): string {
   return trimmed;
 }
 
+export function isValidGitHubClientId(id: string | undefined): boolean {
+  if (!id || typeof id !== 'string') return false;
+  const clean = id.trim();
+  if (clean.length < 16 || clean.length > 64) return false;
+  if (/^[a-zA-Z]+$/.test(clean) && clean.length < 20) return false;
+  return /^[a-zA-Z0-9_.-]{16,64}$/.test(clean);
+}
+
 export function readGitHubOAuthConfig(): GitHubOAuthConfig {
   const clientId = readCleanSecretEnv(process.env.GITHUB_CLIENT_ID);
   const clientSecret = readCleanSecretEnv(process.env.GITHUB_CLIENT_SECRET);
+
+  if (!clientId || !clientSecret) {
+    return {
+      configured: false,
+      clientId: '',
+      clientSecret: '',
+    };
+  }
+
+  if (!isValidGitHubClientId(clientId)) {
+    return {
+      configured: false,
+      clientId,
+      clientSecret,
+      configError: `Invalid GITHUB_CLIENT_ID ("${clientId}"): appears to be a username or name rather than a GitHub OAuth Client ID. OAuth Client IDs are generated under GitHub -> Settings -> Developer Settings -> OAuth Apps (typically 20 characters starting with Ov23... or 20 hex characters).`,
+    };
+  }
+
   return {
-    configured: Boolean(clientId && clientSecret),
+    configured: true,
     clientId,
     clientSecret,
   };
@@ -235,12 +263,37 @@ export function buildGitHubLogoutCookieHeader(isHttps: boolean): string {
   return parts.join('; ');
 }
 
+export interface OAuthStatePayload {
+  nonce: string;
+  exp: number;
+  redirectUri: string;
+  codeVerifier?: string;
+  issuedAt: number;
+}
+
 export class GitHubOAuthStateStore {
   private readonly secret: string;
-  private readonly activeStates = new Map<string, { exp: number; redirectUri: string }>();
+  private readonly storageDir: string | null;
+  private readonly activeStates = new Map<string, OAuthStatePayload>();
 
-  constructor(secret: string) {
+  constructor(secret: string, storageDir?: string) {
     this.secret = secret;
+    const configured = storageDir || readCleanSecretEnv(process.env.OAUTH_STATE_DIR);
+    const targetDir = configured || path.join(os.tmpdir(), 'powerscript-oauth-states');
+    try {
+      if (!existsSync(targetDir)) {
+        mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      }
+      this.storageDir = targetDir;
+    } catch {
+      this.storageDir = null;
+    }
+  }
+
+  private getStateFilePath(nonce: string): string | null {
+    if (!this.storageDir) return null;
+    if (!/^[a-zA-Z0-9_-]{16,64}$/.test(nonce)) return null;
+    return path.join(this.storageDir, `${nonce}.state.json`);
   }
 
   private prune(): void {
@@ -251,20 +304,64 @@ export class GitHubOAuthStateStore {
     if (this.activeStates.size >= MAX_STATE_ENTRIES) {
       this.activeStates.clear();
     }
+    if (this.storageDir) {
+      try {
+        if (existsSync(this.storageDir)) {
+          const files = readdirSync(this.storageDir);
+          for (const file of files) {
+            if (!file.endsWith('.state.json')) continue;
+            const fullPath = path.join(this.storageDir, file);
+            try {
+              const content = readFileSync(fullPath, 'utf8');
+              const parsed = JSON.parse(content) as { exp?: number };
+              if (typeof parsed.exp === 'number' && parsed.exp <= now) {
+                rmSync(fullPath, { force: true });
+              }
+            } catch {
+              rmSync(fullPath, { force: true });
+            }
+          }
+        }
+      } catch {
+        // Non-fatal pruning failure
+      }
+    }
   }
 
-  public issue(redirectUri: string): string {
+  public issue(redirectUri: string, codeVerifier?: string): string {
     this.prune();
-    const nonce = randomBytes(20).toString('base64url');
+    const nonce = randomBytes(24).toString('base64url');
     const exp = Date.now() + OAUTH_STATE_TTL_MS;
-    const payload = Buffer.from(JSON.stringify({ nonce, exp, redirectUri }), 'utf8').toString('base64url');
+    const issuedAt = Date.now();
+    const payloadObj: OAuthStatePayload = {
+      nonce,
+      exp,
+      redirectUri,
+      codeVerifier,
+      issuedAt,
+    };
+    const payload = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
     const sig = createHmac('sha256', this.secret).update(payload).digest('base64url');
-    this.activeStates.set(nonce, { exp, redirectUri });
+
+    // Multi-instance shared storage: atomic write with wx flag
+    const stateFile = this.getStateFilePath(nonce);
+    if (stateFile) {
+      try {
+        writeFileSync(stateFile, JSON.stringify(payloadObj), { flag: 'wx', mode: 0o600 });
+      } catch {
+        // Fall back to memory
+      }
+    }
+    this.activeStates.set(nonce, payloadObj);
     return `${payload}.${sig}`;
   }
 
-  public consume(stateToken: string): { valid: true; redirectUri: string } | { valid: false; reason: string } {
-    if (!stateToken || typeof stateToken !== 'string' || stateToken.length > 2048) {
+  public consume(
+    stateToken: string
+  ):
+    | { valid: true; redirectUri: string; codeVerifier?: string }
+    | { valid: false; reason: string } {
+    if (!stateToken || typeof stateToken !== 'string' || stateToken.length > 4096) {
       return { valid: false, reason: 'Missing or malformed OAuth state token.' };
     }
     const dot = stateToken.indexOf('.');
@@ -281,13 +378,9 @@ export class GitHubOAuthStateStore {
       return { valid: false, reason: 'OAuth state signature verification failed.' };
     }
 
-    let decoded: { nonce?: string; exp?: number; redirectUri?: string };
+    let decoded: OAuthStatePayload;
     try {
-      decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-        nonce?: string;
-        exp?: number;
-        redirectUri?: string;
-      };
+      decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as OAuthStatePayload;
     } catch {
       return { valid: false, reason: 'Corrupted OAuth state payload.' };
     }
@@ -296,16 +389,52 @@ export class GitHubOAuthStateStore {
       return { valid: false, reason: 'Incomplete OAuth state payload.' };
     }
     if (Date.now() > decoded.exp) {
+      const stateFile = this.getStateFilePath(decoded.nonce);
+      if (stateFile) {
+        try { rmSync(stateFile, { force: true }); } catch {}
+      }
       this.activeStates.delete(decoded.nonce);
       return { valid: false, reason: 'OAuth state expired. Please try signing in again.' };
     }
 
-    const stored = this.activeStates.get(decoded.nonce);
-    if (!stored) {
-      return { valid: false, reason: 'OAuth state unknown or already consumed.' };
+    let codeVerifier = decoded.codeVerifier;
+    if (this.storageDir) {
+      let foundOnDisk = false;
+      const stateFile = this.getStateFilePath(decoded.nonce);
+      if (stateFile) {
+        try {
+          if (existsSync(stateFile)) {
+            rmSync(stateFile);
+            foundOnDisk = true;
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+      const inMem = this.activeStates.get(decoded.nonce);
+      this.activeStates.delete(decoded.nonce);
+      if (inMem?.codeVerifier && !codeVerifier) {
+        codeVerifier = inMem.codeVerifier;
+      }
+      if (!foundOnDisk) {
+        return { valid: false, reason: 'OAuth state unknown or already consumed.' };
+      }
+    } else {
+      const inMem = this.activeStates.get(decoded.nonce);
+      this.activeStates.delete(decoded.nonce);
+      if (!inMem) {
+        return { valid: false, reason: 'OAuth state unknown or already consumed.' };
+      }
+      if (inMem.codeVerifier && !codeVerifier) {
+        codeVerifier = inMem.codeVerifier;
+      }
     }
-    this.activeStates.delete(decoded.nonce);
-    return { valid: true, redirectUri: stored.redirectUri };
+
+    return {
+      valid: true,
+      redirectUri: decoded.redirectUri,
+      codeVerifier,
+    };
   }
 }
 
@@ -314,7 +443,13 @@ export function resolveGitHubRedirectUri(requestHost: string | undefined, isHttp
   if (explicitRedirect) {
     try {
       const parsed = new URL(explicitRedirect);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const isUnroutableDummy =
+        parsed.hostname.endsWith('.ai.studio') ||
+        parsed.hostname === 'ai.studio' ||
+        parsed.hostname === 'example.com' ||
+        parsed.hostname.endsWith('.example.com');
+
+      if (!isUnroutableDummy && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
         return parsed.toString();
       }
     } catch {
@@ -438,8 +573,18 @@ export async function exchangeGitHubOAuthCode(
   clientId: string,
   clientSecret: string,
   code: string,
-  redirectUri: string
+  redirectUri: string,
+  codeVerifier?: string
 ): Promise<{ accessToken: string; scope: string }> {
+  const bodyPayload: Record<string, string> = {
+    client_id: clientId,
+    client_secret: clientSecret,
+    code,
+    redirect_uri: redirectUri,
+  };
+  if (codeVerifier) {
+    bodyPayload.code_verifier = codeVerifier;
+  }
   const { status, data } = await githubFetchJson<{
     access_token?: string;
     scope?: string;
@@ -451,12 +596,7 @@ export async function exchangeGitHubOAuthCode(
       Accept: 'application/json',
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      client_id: clientId,
-      client_secret: clientSecret,
-      code,
-      redirect_uri: redirectUri,
-    }),
+    body: JSON.stringify(bodyPayload),
   });
 
   if (status >= 400 || !data.access_token) {

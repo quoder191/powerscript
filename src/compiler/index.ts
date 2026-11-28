@@ -76,6 +76,13 @@ import type {
   SecurityAnalyzerResult,
 } from './security-analyzer.ts';
 
+import {
+  collectTransitiveNativeStdlib,
+  getAllNativeStdlibSpecs,
+  resolveNativeStdlib,
+  type NativeStdlibModuleSpec,
+} from './stdlib/native/index.ts';
+
 // ==========================================
 // COMPILER TIMINGS
 // ==========================================
@@ -207,6 +214,154 @@ function convertSecurityDiagnostics(
       hint: diagnostic.suggestion,
     };
   });
+}
+
+// ==========================================
+// NATIVE STDLIB COMPILATION CACHE
+// ==========================================
+
+interface CachedNativeStdlibArtifact {
+  factoryCode: string;
+  transformedAst: ProgramNode;
+  diagnostics: CompilerDiagnostic[];
+  success: boolean;
+}
+
+const nativeStdlibArtifactCache = new Map<string, CachedNativeStdlibArtifact>();
+
+function getOrCompileNativeStdlibArtifact(spec: NativeStdlibModuleSpec): CachedNativeStdlibArtifact {
+  const existing = nativeStdlibArtifactCache.get(spec.key);
+  if (existing) return existing;
+
+  const lexRes = tokenize(spec.source);
+  const parseRes = parse(lexRes.tokens);
+  const transformRes = transform(parseRes.ast);
+  const diagnostics: CompilerDiagnostic[] = [
+    ...lexRes.diagnostics,
+    ...parseRes.diagnostics,
+    ...transformRes.diagnostics,
+  ];
+
+  const hasLexOrParseErrors =
+    lexRes.diagnostics.some((d) => d.severity === 'error') ||
+    parseRes.diagnostics.some((d) => d.severity === 'error');
+
+  let securityOk = false;
+  if (!hasLexOrParseErrors) {
+    const policyManager = new SecurityPolicyManager();
+    const tc = new TypeChecker(policyManager.policy.typeSafety);
+    const tcRes = tc.check(transformRes.ast);
+    for (const td of tcRes.diagnostics) {
+      if (!diagnostics.some((e) => e.line === td.line && e.message === td.message)) {
+        diagnostics.push(td);
+      }
+    }
+    const sec = new SecurityAnalyzer({
+      stopOnFirstError: false,
+      policy: policyManager.policy.ownership,
+    }).analyze(transformRes.ast);
+    const cap = new CapabilitySecurityManager(undefined, spec.virtualPath).analyze(transformRes.ast);
+    const analysisComplete = sec.analysisComplete && cap.analysisComplete;
+    const secSuccess = sec.success && cap.success && analysisComplete;
+    securityOk = secSuccess;
+    diagnostics.push(
+      ...convertSecurityDiagnostics({
+        success: secSuccess,
+        diagnostics: [...sec.diagnostics, ...cap.diagnostics],
+        errorCount: sec.errorCount + cap.errorCount,
+        warningCount: sec.warningCount + cap.warningCount,
+        analysisComplete,
+        incompleteReasons: [...sec.incompleteReasons],
+      })
+    );
+  }
+
+  const hasError = diagnostics.some((d) => d.severity === 'error') || !securityOk;
+  let factoryCode = '';
+  if (!hasError) {
+    const optOut = optimizeAST(transformRes.ast);
+    const genOut = generateWithSourceMap(optOut.ast, {
+      includeRuntime: false,
+      moduleSyntax: 'module-factory',
+      asyncFunctions: transformRes.asyncFunctions,
+      refFunctionParams: transformRes.refFunctionParams,
+      interactiveAsync: false,
+      minify: false,
+    });
+    factoryCode = `(__ejs_require, __ejs_exports, __ejs_module_id) => {\n${genOut.code
+      .split('\n')
+      .map((l) => `  ${l}`)
+      .join('\n')}\n}`;
+  }
+
+  const artifact: CachedNativeStdlibArtifact = {
+    factoryCode,
+    transformedAst: transformRes.ast,
+    diagnostics: diagnostics.map((d) => ({ ...d, message: `[${spec.key}] ${d.message}` })),
+    success: !hasError,
+  };
+  if (artifact.success) {
+    nativeStdlibArtifactCache.set(spec.key, artifact);
+  }
+  return artifact;
+}
+
+function extractNativeStdlibSpecifiers(program: ProgramNode): string[] {
+  const specs: string[] = [];
+  for (const stmt of program.body) {
+    if (stmt.kind === 'ImportStatement' && resolveNativeStdlib(stmt.modulePath)) {
+      specs.push(stmt.modulePath);
+    } else if (stmt.kind === 'ExportDeclaration' && stmt.source && resolveNativeStdlib(stmt.source)) {
+      specs.push(stmt.source);
+    }
+  }
+  return specs;
+}
+
+function buildNativeStdlibRegistrationBlock(orderedSpecs: NativeStdlibModuleSpec[]): {
+  code: string;
+  diagnostics: CompilerDiagnostic[];
+  success: boolean;
+} {
+  if (orderedSpecs.length === 0) {
+    return { code: '', diagnostics: [], success: true };
+  }
+  const diags: CompilerDiagnostic[] = [];
+  const fnDecls: string[] = [];
+  const mapEntries: string[] = [];
+
+  for (let i = 0; i < orderedSpecs.length; i++) {
+    const spec = orderedSpecs[i];
+    const artifact = getOrCompileNativeStdlibArtifact(spec);
+    if (!artifact.success) {
+      diags.push(...artifact.diagnostics);
+      return { code: '', diagnostics: diags, success: false };
+    }
+    const varName = `__ejs_native_mod_${i}`;
+    fnDecls.push(`  const ${varName} = ${artifact.factoryCode};`);
+    mapEntries.push(`${JSON.stringify(spec.key)}: ${varName}`);
+    for (const alias of spec.aliases) {
+      if (alias !== spec.key) {
+        mapEntries.push(`${JSON.stringify(alias)}: ${varName}`);
+      }
+    }
+  }
+
+  const snippet = `${fnDecls.join('\n')}\n  __ejs.registerNativeModules({ ${mapEntries.join(', ')} });\n`;
+  return { code: snippet, diagnostics: diags, success: true };
+}
+
+function injectNativeStdlibIntoSandboxCode(code: string, registrationSnippet: string): string {
+  if (!registrationSnippet) return code;
+  const marker = '// --- EasyJS Program ---';
+  const markerIdx = code.indexOf(marker);
+  if (markerIdx !== -1) {
+    const braceIdx = code.indexOf('{', markerIdx);
+    if (braceIdx !== -1) {
+      return `${code.slice(0, braceIdx + 1)}\n${registrationSnippet}${code.slice(braceIdx + 1)}`;
+    }
+  }
+  return `${registrationSnippet}${code}`;
 }
 
 // ==========================================
@@ -516,6 +671,28 @@ export function compileEasyJS(
         }
       );
 
+  let finalCode = genOut.code;
+  let finalHasErrors = hasErrors;
+
+  if (
+    !hasErrors &&
+    options.moduleSyntax !== 'esm' &&
+    options.moduleSyntax !== 'module-factory'
+  ) {
+    const directNativeSpecs = extractNativeStdlibSpecifiers(optResult.ast);
+    if (directNativeSpecs.length > 0) {
+      const orderedNative = collectTransitiveNativeStdlib(directNativeSpecs);
+      const reg = buildNativeStdlibRegistrationBlock(orderedNative);
+      if (!reg.success) {
+        diagnostics.push(...reg.diagnostics);
+        finalHasErrors = true;
+        finalCode = '';
+      } else {
+        finalCode = injectNativeStdlibIntoSandboxCode(finalCode, reg.code);
+      }
+    }
+  }
+
   const generateMs = Number(
     (performance.now() - t3).toFixed(2)
   );
@@ -534,7 +711,7 @@ export function compileEasyJS(
 
   return {
 
-    success: !hasErrors,
+    success: !finalHasErrors,
 
     tokens: lexResult.tokens,
 
@@ -544,7 +721,7 @@ export function compileEasyJS(
 
     optimizedAst: optResult.ast,
 
-    code: genOut.code,
+    code: finalCode,
 
     sourceMap: genOut.sourceMap,
 
@@ -679,9 +856,49 @@ export async function runEasyJSInterpreted(
     return compiled;
   }
 
+  const entryFilePath = options.entryFilePath ?? '<entry>';
+  const resolvedModules: Record<string, ProgramNode> = { ...(options.resolvedModules ?? {}) };
+  const moduleImportMap: Record<string, Record<string, string>> = { ...(options.moduleImportMap ?? {}) };
+
+  const directNative = extractNativeStdlibSpecifiers(compiled.transformedAst);
+  if (directNative.length > 0) {
+    const orderedNative = collectTransitiveNativeStdlib(directNative);
+    const entryMap: Record<string, string> = { ...(moduleImportMap[entryFilePath] ?? {}) };
+    for (const stmt of compiled.transformedAst.body) {
+      if (stmt.kind === 'ImportStatement') {
+        const spec = resolveNativeStdlib(stmt.modulePath);
+        if (spec) entryMap[stmt.modulePath] = spec.virtualPath;
+      }
+    }
+    moduleImportMap[entryFilePath] = entryMap;
+
+    for (const spec of orderedNative) {
+      const artifact = getOrCompileNativeStdlibArtifact(spec);
+      if (artifact.success) {
+        resolvedModules[spec.virtualPath] = artifact.transformedAst;
+        const modMap: Record<string, string> = {};
+        for (const s of artifact.transformedAst.body) {
+          if (s.kind === 'ImportStatement') {
+            const dep = resolveNativeStdlib(s.modulePath);
+            if (dep) modMap[s.modulePath] = dep.virtualPath;
+          } else if (s.kind === 'ExportDeclaration' && s.source) {
+            const dep = resolveNativeStdlib(s.source);
+            if (dep) modMap[s.source] = dep.virtualPath;
+          }
+        }
+        moduleImportMap[spec.virtualPath] = modMap;
+      }
+    }
+  }
+
   const execution = await runASTInterpreter(
     compiled.transformedAst,
-    options
+    {
+      ...options,
+      entryFilePath,
+      resolvedModules,
+      moduleImportMap,
+    }
   );
 
   return {
@@ -731,6 +948,12 @@ export { formatEasyJS } from './formatter.ts';
 export { disposeActiveBrowserSandbox } from './utils/helpers.ts';
 export * from './module-fs.ts';
 export * from './module-resolver.ts';
+export {
+  getAllNativeStdlibSpecs,
+  resolveNativeStdlib,
+  collectTransitiveNativeStdlib,
+  type NativeStdlibModuleSpec,
+} from './stdlib/native/index.ts';
 export {
   SandboxBuilderEngine,
   SANDBOX_SHADOWED_GLOBALS,

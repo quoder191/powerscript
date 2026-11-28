@@ -460,6 +460,42 @@ section("hero", { className: "panel" }, () => {
   })
 })`,
   },
+  {
+    id: 'native-algorithms-stdlib',
+    number: '12',
+    category: 'stdlib',
+    categoryLabel: 'Standard Library',
+    title: 'Native Algorithmic Standard Library (12 Modules)',
+    summary:
+      'Import pure PowerScript algorithms & data structures across sorting/searching, collections, trees/heaps, graphs, dynamic programming, combinatorics, number theory, string matching, 32-bit bits, 2D computational geometry, and statistics—all compiled through the full ownership and security pipeline.',
+    highlights: [
+      'Sorting & Trees: stdlib/sorting (mergeSort, quickSort, shellSort, interpolationSearch, jumpSearch), stdlib/collections (Deque, CircularQueue, HashMap, LRUCache), stdlib/trees (AVLTree, Trie, SegmentTree, FenwickTree, DisjointSet)',
+      'Graphs, DP & Combinatorics: stdlib/graph (bfs, dfs, dijkstra, edmondsKarp, johnsonAllPairs, tarjanSCC, kosarajuSCC, kruskalMST), stdlib/dp (knapsack01, editDistance, lcs), stdlib/combinatorics (nCrMod, pascalsTriangle, nQueensSolve)',
+      'Math, Strings, Bits, Geometry & Stats: stdlib/number_theory (crt, zellerWeekday, uglyNumbers), stdlib/strings (kmpSearch, parseNestedBrackets, xorCipher), stdlib/bits (addBinaryStrings), stdlib/geometry, stdlib/stats (gaussianElimination), or umbrella stdlib/algorithms',
+    ],
+    code: `import { mergeSort, binarySearch } from "stdlib/sorting"
+import { Graph, dijkstra, reconstructPath } from "stdlib/graph"
+import { DisjointSet } from "stdlib/trees"
+import { editDistance, knapsack01 } from "stdlib/dp"
+import { modPow, sieveEratosthenes } from "stdlib/number_theory"
+
+nums = mergeSort([34, 7, 23, 32, 5, 62])
+print("Sorted:", join(nums, ","), "| idx(23):", binarySearch(nums, 23))
+
+g = new Graph(4, true)
+g.addEdge(0, 1, 2)
+g.addEdge(1, 2, 3)
+g.addEdge(0, 2, 10)
+g.addEdge(2, 3, 1)
+sp = dijkstra(g, 0)
+print("Shortest 0->3:", sp.dist[3], "| Path:", join(reconstructPath(sp.prev, 0, 3), "->"))
+
+dsu = new DisjointSet(4)
+dsu.union(0, 1)
+print("Primes<=15:", join(sieveEratosthenes(15), ","), "| modPow:", modPow(2, 10, 1000))
+print("Edit dist:", editDistance("kitten", "sitting"), "| Knapsack:", knapsack01([2, 3, 4], [3, 4, 5], 5).maxValue)
+print("Connected(0,1):", dsu.connected(0, 1))`,
+  },
 ];
 
 interface SyntaxGuideProps {

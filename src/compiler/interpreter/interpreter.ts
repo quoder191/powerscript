@@ -21,6 +21,7 @@ import {
 } from '../utils/helpers.ts';
 import { YourGuiEngine } from '../stdlib/yourgui/index.ts';
 import { sanitizeYourGuiHtmlString } from '../stdlib/yourgui/sanitizer.ts';
+import { resolveNativeStdlib } from '../stdlib/native/index.ts';
 import {
   NetworkPolicyManager,
   SecurityPolicyManager,
@@ -343,7 +344,11 @@ function formatVal(v: unknown): string {
     if (obj.__structName && typeof obj.toString === 'function') return String((obj.toString as () => string)());
     if (obj.__isEjsInstance) {
       const inst = v as EjsInstance;
-      return `${inst.classDef.name} ${JSON.stringify(inst.fields)}`;
+      try {
+        return `${inst.classDef.name} ${JSON.stringify(inst.fields)}`;
+      } catch {
+        return `<${inst.classDef.name}>`;
+      }
     }
     if (obj.__isEjsFn) return `<fn ${(v as EjsCallable).name}>`;
     if (typeof (obj as { toString?: () => string }).toString === 'function' && obj.toString !== Object.prototype.toString) {
@@ -1602,6 +1607,9 @@ export class ASTInterpreter {
       }
       return Object.prototype.hasOwnProperty.call(o, prop) ? o[prop] : undefined;
     }
+    if (typeof obj === 'string' && prop === 'length') {
+      return obj.length;
+    }
     return undefined;
   }
 
@@ -1624,6 +1632,14 @@ export class ASTInterpreter {
       const found = this.findMethod(inst.classDef, method);
       if (!found) throw new Error(`MethodError: '${inst.classDef.name}' has no method '${method}()'`);
       return this.invokeCallableValue({ ...found.fn, boundSelf: inst, boundSuper: found.owner.superDef }, args, line);
+    }
+
+    if (typeof obj === 'object' && (obj as EjsClassDef).__isEjsClass) {
+      const clsDef = obj as EjsClassDef;
+      if (Object.prototype.hasOwnProperty.call(clsDef.staticProps, method)) {
+        return this.invokeCallableValue(clsDef.staticProps[method], args, line);
+      }
+      throw new Error(`MethodError: Class '${clsDef.name}' has no static method '${method}()'`);
     }
 
     if (typeof obj === 'object' && !Array.isArray(obj) && !(obj instanceof Set)) {
@@ -1658,6 +1674,9 @@ export class ASTInterpreter {
         case 'removeAt':
           return obj.splice(Number(args[0]), 1)[0];
         case 'sort':
+          if (args[0] && (typeof args[0] === 'function' || (args[0] as EjsCallable).__isEjsFn)) {
+            return this.sortWithComparator(obj, args[0], line);
+          }
           return this.smartSort(obj, false);
         case 'sortDesc':
           return this.smartSort(obj, true);
@@ -1719,6 +1738,49 @@ export class ASTInterpreter {
           return obj.length ? Math.max(...obj.map(Number)) : null;
         case 'clone':
           return [...obj];
+        case 'slice':
+          return obj.slice(args[0] !== undefined ? Number(args[0]) : undefined, args[1] !== undefined ? Number(args[1]) : undefined);
+        case 'shift':
+          return obj.shift();
+        case 'unshift':
+          obj.unshift(...args);
+          return obj.length;
+        case 'indexOf':
+          return obj.indexOf(args[0], args[1] !== undefined ? Number(args[1]) : 0);
+        case 'lastIndexOf':
+          return args[1] !== undefined ? obj.lastIndexOf(args[0], Number(args[1])) : obj.lastIndexOf(args[0]);
+        case 'join':
+          return obj.join(args[0] !== undefined ? String(args[0]) : ', ');
+        case 'concat':
+          return obj.concat(...(args as unknown[][]));
+        case 'flat':
+          return obj.flat(args[0] !== undefined ? Number(args[0]) : 1);
+        case 'every': {
+          for (const item of obj) {
+            await this.tickLoop();
+            if (!this.isTruthy(await this.invokeCallableValue(args[0], [item], line))) return false;
+          }
+          return true;
+        }
+        case 'some': {
+          for (const item of obj) {
+            await this.tickLoop();
+            if (this.isTruthy(await this.invokeCallableValue(args[0], [item], line))) return true;
+          }
+          return false;
+        }
+        case 'reduce': {
+          if (args.length < 2 && obj.length === 0) {
+            throw new Error('TypeError: Reduce of empty array with no initial value');
+          }
+          let acc = args.length >= 2 ? args[1] : obj[0];
+          const startIdx = args.length >= 2 ? 0 : 1;
+          for (let i = startIdx; i < obj.length; i++) {
+            await this.tickLoop();
+            acc = await this.invokeCallableValue(args[0], [acc, obj[i], i], line);
+          }
+          return acc;
+        }
       }
     }
 
@@ -1743,10 +1805,36 @@ export class ASTInterpreter {
           return obj.includes(String(args[0]));
         case 'reverse':
           return obj.split('').reverse().join('');
+        case 'chars':
+          return obj.split('');
+        case 'slice':
+          return obj.slice(args[0] !== undefined ? Number(args[0]) : undefined, args[1] !== undefined ? Number(args[1]) : undefined);
+        case 'substring':
+          return obj.substring(Number(args[0] ?? 0), args[1] !== undefined ? Number(args[1]) : undefined);
+        case 'charAt':
+          return obj.charAt(Number(args[0] ?? 0));
+        case 'charCodeAt':
+          return obj.charCodeAt(Number(args[0] ?? 0));
+        case 'indexOf':
+          return obj.indexOf(String(args[0] ?? ''), Number(args[1] ?? 0));
+        case 'lastIndexOf':
+          return args[1] !== undefined ? obj.lastIndexOf(String(args[0] ?? ''), Number(args[1])) : obj.lastIndexOf(String(args[0] ?? ''));
+        case 'startsWith':
+          return obj.startsWith(String(args[0] ?? ''), args[1] !== undefined ? Number(args[1]) : 0);
+        case 'endsWith':
+          return args[1] !== undefined ? obj.endsWith(String(args[0] ?? ''), Number(args[1])) : obj.endsWith(String(args[0] ?? ''));
+        case 'repeat':
+          return obj.repeat(Math.max(0, Math.min(100_000, Math.trunc(Number(args[0] ?? 0)))));
+        case 'padStart':
+          return obj.padStart(Number(args[0] ?? 0), args[1] !== undefined ? String(args[1]) : ' ');
+        case 'padEnd':
+          return obj.padEnd(Number(args[0] ?? 0), args[1] !== undefined ? String(args[1]) : ' ');
         case 'len':
         case 'length':
         case 'size':
           return obj.length;
+        case 'isEmpty':
+          return obj.length === 0;
         case 'toInt':
           return Number.parseInt(obj.trim(), 10);
         case 'toFloat':
@@ -1904,6 +1992,34 @@ export class ASTInterpreter {
       const res = typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b));
       return desc ? -res : res;
     });
+  }
+
+  private async sortWithComparator(arr: unknown[], cmpFn: unknown, line: number): Promise<unknown[]> {
+    const n = arr.length;
+    if (n <= 1) return arr;
+    let src = [...arr];
+    let dst = new Array<unknown>(n);
+    for (let width = 1; width < n; width *= 2) {
+      for (let i = 0; i < n; i += 2 * width) {
+        const mid = Math.min(i + width, n);
+        const end = Math.min(i + 2 * width, n);
+        let l = i;
+        let r = mid;
+        for (let k = i; k < end; k++) {
+          await this.tickLoop();
+          if (l < mid && (r >= end || Number(await this.invokeCallableValue(cmpFn, [src[l], src[r]], line)) <= 0)) {
+            dst[k] = src[l++];
+          } else {
+            dst[k] = src[r++];
+          }
+        }
+      }
+      const tmp = src;
+      src = dst;
+      dst = tmp;
+    }
+    for (let i = 0; i < n; i++) arr[i] = src[i];
+    return arr;
   }
 
   private shuffleArray(arr: unknown[]): unknown[] {
@@ -2515,7 +2631,9 @@ export class ASTInterpreter {
   }
 
   private async loadModuleAsync(rawPath: string): Promise<Record<string, unknown>> {
-    const mappedPath = this.options.moduleImportMap?.[this.currentModulePath]?.[rawPath];
+    const mappedPath =
+      this.options.moduleImportMap?.[this.currentModulePath]?.[rawPath] ??
+      resolveNativeStdlib(rawPath)?.virtualPath;
     if (mappedPath) {
       if (this.options.jsonModules && Object.prototype.hasOwnProperty.call(this.options.jsonModules, mappedPath)) {
         const parsed = this.options.jsonModules[mappedPath];
@@ -2564,19 +2682,33 @@ export class ASTInterpreter {
     const modules: Record<string, Record<string, unknown>> = {
       'stdlib/math': {
         PI: Math.PI,
+        TAU: Math.PI * 2,
         E: Math.E,
+        INF: Infinity,
+        EPSILON: 1e-12,
         sin: Math.sin,
         cos: Math.cos,
         tan: Math.tan,
+        asin: Math.asin,
+        acos: Math.acos,
+        atan: Math.atan,
+        atan2: Math.atan2,
         log: Math.log,
+        log2: Math.log2,
+        log10: Math.log10,
         exp: Math.exp,
         sqrt: Math.sqrt,
+        cbrt: Math.cbrt,
         pow: Math.pow,
         abs: Math.abs,
         round: Math.round,
         floor: Math.floor,
         ceil: Math.ceil,
+        trunc: Math.trunc,
+        sign: Math.sign,
         hypot: Math.hypot,
+        degToRad: (deg: number) => (deg * Math.PI) / 180,
+        radToDeg: (rad: number) => (rad * 180) / Math.PI,
         clamp: (n: number, lo: number, hi: number) => Math.min(Math.max(n, lo), hi),
         lerp: (a: number, b: number, t: number) => a + (b - a) * t,
         factorial: (n: number) => {
@@ -2809,6 +2941,17 @@ export class ASTInterpreter {
     def('join', (arr: unknown[], sep = ', ') => arr.join(String(sep)));
     def('replace', (s: unknown, a: string, b: string) => String(s).split(a).join(b));
     def('reverse', (x: unknown) => (typeof x === 'string' ? x.split('').reverse().join('') : [...(x as unknown[])].reverse()));
+    def('ord', (ch: unknown) => {
+      const s = String(ch ?? '');
+      return s.length > 0 ? s.charCodeAt(0) : -1;
+    });
+    def('chr', (code: unknown) => {
+      const n = Math.trunc(Number(code));
+      if (!Number.isFinite(n) || n < 0 || n > 0x10ffff) {
+        throw new Error(`ValueError: chr() code point out of range: ${code}`);
+      }
+      return String.fromCodePoint(n);
+    });
     def('contains', (col: unknown, val: unknown) => this.hasMember(col, val));
     def('length', (x: unknown) => (Array.isArray(x) || typeof x === 'string' ? x.length : typeof x === 'object' && x ? Object.keys(x).length : 0));
     def('len', env.get('length'));

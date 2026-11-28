@@ -271,19 +271,33 @@ export const MODULES_STDLIB_SOURCE = `
   const BUILTIN_MODULES = Object.freeze({
     "stdlib/math": Object.freeze({
       PI: Math.PI,
+      TAU: Math.PI * 2,
       E: Math.E,
+      INF: Infinity,
+      EPSILON: 1e-12,
       sin: Math.sin,
       cos: Math.cos,
       tan: Math.tan,
+      asin: Math.asin,
+      acos: Math.acos,
+      atan: Math.atan,
+      atan2: Math.atan2,
       log: Math.log,
+      log2: Math.log2,
+      log10: Math.log10,
       exp: Math.exp,
       sqrt: Math.sqrt,
+      cbrt: Math.cbrt,
       pow: Math.pow,
       abs: Math.abs,
       round: Math.round,
       floor: Math.floor,
       ceil: Math.ceil,
+      trunc: Math.trunc,
+      sign: Math.sign,
       hypot: Math.hypot,
+      degToRad: (deg) => (deg * Math.PI) / 180,
+      radToDeg: (rad) => (rad * 180) / Math.PI,
       clamp: (n, lo, hi) => Math.min(Math.max(n, lo), hi),
       lerp: (a, b, t) => a + (b - a) * t,
       factorial: (n) => {
@@ -354,6 +368,18 @@ export const MODULES_STDLIB_SOURCE = `
     "yourgui": yourguiLib,
   });
 
+  const NATIVE_MODULE_FACTORIES = Object.create(null);
+  const NATIVE_MODULE_CACHE = new Map();
+
+  const registerNativeModules = (entries) => {
+    if (!entries || typeof entries !== "object") return;
+    for (const [k, factory] of Object.entries(entries)) {
+      if (typeof factory === "function") {
+        NATIVE_MODULE_FACTORIES[k] = factory;
+      }
+    }
+  };
+
   const loadModule = (path) => {
     const key = String(path).trim().replace(/^(\\.\\/|@)/, "");
     if (Object.prototype.hasOwnProperty.call(BUILTIN_MODULES, key)) {
@@ -362,6 +388,22 @@ export const MODULES_STDLIB_SOURCE = `
     const shortKey = key.startsWith("stdlib/") ? key : \`stdlib/\${key}\`;
     if (Object.prototype.hasOwnProperty.call(BUILTIN_MODULES, shortKey)) {
       return BUILTIN_MODULES[shortKey];
+    }
+    const nativeKey = Object.prototype.hasOwnProperty.call(NATIVE_MODULE_FACTORIES, key)
+      ? key
+      : Object.prototype.hasOwnProperty.call(NATIVE_MODULE_FACTORIES, shortKey)
+        ? shortKey
+        : null;
+    if (nativeKey) {
+      if (NATIVE_MODULE_CACHE.has(nativeKey)) {
+        return NATIVE_MODULE_CACHE.get(nativeKey);
+      }
+      const exportsObj = {};
+      Object.defineProperty(exportsObj, "__esModule", { value: true, enumerable: false });
+      NATIVE_MODULE_CACHE.set(nativeKey, exportsObj);
+      const nativeRequire = (specifier, _fromFile) => loadModule(specifier);
+      NATIVE_MODULE_FACTORIES[nativeKey](nativeRequire, exportsObj, nativeKey);
+      return exportsObj;
     }
     if (Object.prototype.hasOwnProperty.call(PACKAGE_REGISTRY, key)) {
       return pkgLib.use(key);

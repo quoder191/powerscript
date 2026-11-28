@@ -39,7 +39,13 @@ const __ejs = (() => {
     if (typeof v === "object" && typeof v.toString === "function" && v.toString !== Object.prototype.toString) {
       return v.toString();
     }
-    if (typeof v === "object") return JSON.stringify(v);
+    if (typeof v === "object") {
+      try {
+        return JSON.stringify(v);
+      } catch {
+        return "[Object]";
+      }
+    }
     return String(v);
   };
 
@@ -199,6 +205,29 @@ ${MODULES_STDLIB_SOURCE}
           return obj.length ? Math.max(...obj) : null;
         case "clone":
           return [...obj];
+        case "slice":
+          return obj.slice(args[0], args[1]);
+        case "shift":
+          return obj.shift();
+        case "unshift":
+          obj.unshift(...args);
+          return obj.length;
+        case "indexOf":
+          return obj.indexOf(args[0], args[1]);
+        case "lastIndexOf":
+          return obj.lastIndexOf(args[0], args[1]);
+        case "join":
+          return obj.join(args[0] ?? ", ");
+        case "concat":
+          return obj.concat(...args);
+        case "flat":
+          return obj.flat(args[0] ?? 1);
+        case "every":
+          return obj.every(args[0]);
+        case "some":
+          return obj.some(args[0]);
+        case "reduce":
+          return args.length >= 2 ? obj.reduce(args[0], args[1]) : obj.reduce(args[0]);
         default:
           if (typeof obj[method] === "function") return obj[method](...args);
       }
@@ -227,6 +256,28 @@ ${MODULES_STDLIB_SOURCE}
           return obj.split("").reverse().join("");
         case "chars":
           return obj.split("");
+        case "slice":
+          return obj.slice(args[0], args[1]);
+        case "substring":
+          return obj.substring(args[0], args[1]);
+        case "charAt":
+          return obj.charAt(args[0] ?? 0);
+        case "charCodeAt":
+          return obj.charCodeAt(args[0] ?? 0);
+        case "indexOf":
+          return obj.indexOf(String(args[0] ?? ""), args[1] ?? 0);
+        case "lastIndexOf":
+          return obj.lastIndexOf(String(args[0] ?? ""), args[1]);
+        case "startsWith":
+          return obj.startsWith(String(args[0] ?? ""), args[1] ?? 0);
+        case "endsWith":
+          return obj.endsWith(String(args[0] ?? ""), args[1]);
+        case "repeat":
+          return obj.repeat(Math.max(0, Math.min(100000, Math.trunc(Number(args[0] ?? 0)))));
+        case "padStart":
+          return obj.padStart(args[0], args[1]);
+        case "padEnd":
+          return obj.padEnd(args[0], args[1]);
         case "len":
         case "length":
         case "size":
@@ -390,6 +441,7 @@ ${MODULES_STDLIB_SOURCE}
     iter,
     has: hasMember,
     loadModule,
+    registerNativeModules,
     stack: stackLib,
     db: dbLib,
     server: serverLib,
@@ -472,6 +524,8 @@ ${MODULES_STDLIB_SOURCE}
     join: (arr, sep = ", ") => arr.join(sep),
     replace: (s, a, b) => String(s).split(a).join(b),
     reverse: (x) => (typeof x === "string" ? x.split("").reverse().join("") : [...x].reverse()),
+    ord,
+    chr,
     contains: (col, val) => hasMember(col, val),
     append: (arr, val) => { arr.push(val); return arr; },
     push: (col, val) => callMethod(col, "push", [val]),
@@ -1059,7 +1113,7 @@ const {
   sleep, time, date, timer, interval, stop, exit, download, readFile, writeFile, deleteFile,
   toInt, int, toFloat, float, toStr, str, toText, toBool,
   len, length, typeOf, assert, range,
-  uppercase, upper, lowercase, lower, trim, split, join, replace, reverse, contains,
+  uppercase, upper, lowercase, lower, trim, split, join, replace, reverse, ord, chr, contains,
   append, push, pop, remove, sort, shuffle, find, filter, unique, first, last,
   keys, values, entries, map, reduce, sum, avg, take,
   slugify, capitalize, truncate, chunk, zip, deepClone, formatCurrency, percent,
