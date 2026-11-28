@@ -68,6 +68,14 @@ import { runModuleSystemTests } from '../tests/modules.test.ts';
 import { runParserTests } from '../tests/parser.test.ts';
 import { runAdversarialSecurityTests } from '../tests/security.adversarial.test.ts';
 import { runTransformerTests } from '../tests/transformer.test.ts';
+import { runNativeStdlibAlgorithmTests } from '../tests/stdlib.algorithms.test.ts';
+import { runOopAdvancedTests } from '../tests/oop.advanced.test.ts';
+import { runLowLevelPointerTests } from '../tests/lowlevel.pointers.test.ts';
+import { runTypeCheckerOptimizerTests } from '../tests/typechecker.optimizer.test.ts';
+import { runInterpreterDebuggerTests } from '../tests/interpreter.debugger.test.ts';
+import { runCoreStdlibTests } from '../tests/stdlib.core.test.ts';
+import { runDeepAlgorithmTests } from '../tests/algorithms.deep.test.ts';
+import { runLexerParserEdgeTests } from '../tests/lexer.parser.edge.test.ts';
 
 const PRESETS: ExamplePreset[] = [
   {
@@ -505,17 +513,43 @@ print(*secretKey)
 ];
 
 async function executeAllTests(): Promise<TestCaseResult[]> {
-  const [genResults, secResults, modResults] = await Promise.all([
+  const [
+    genResults,
+    secResults,
+    modResults,
+    oopResults,
+    lowResults,
+    dbgResults,
+    coreStdResults,
+    algoResults,
+    deepAlgoResults,
+    edgeResults,
+  ] = await Promise.all([
     runGeneratorTests(),
     runAdversarialSecurityTests(),
     runModuleSystemTests(),
+    runOopAdvancedTests(),
+    runLowLevelPointerTests(),
+    runInterpreterDebuggerTests(),
+    runCoreStdlibTests(),
+    runNativeStdlibAlgorithmTests(),
+    runDeepAlgorithmTests(),
+    runLexerParserEdgeTests(),
   ]);
   return [
     ...runLexerTests(),
     ...runParserTests(),
+    ...edgeResults,
     ...runTransformerTests(),
     ...modResults,
     ...genResults,
+    ...oopResults,
+    ...lowResults,
+    ...runTypeCheckerOptimizerTests(),
+    ...dbgResults,
+    ...coreStdResults,
+    ...algoResults,
+    ...deepAlgoResults,
     ...secResults,
   ];
 }

@@ -634,13 +634,14 @@ export class SecurityAnalyzer {
                         break;
                     }
 
-                    // Returning `&localOwner` / `borrow localOwner` directly
+                    // Returning `&local` / `borrow local` directly
                     if (
                         statement.value.kind === "PointerExpression" &&
                         (statement.value.op === "addr" || statement.value.op === "borrow") &&
                         statement.value.argument.kind === "Identifier"
                     ) {
-                        const oid = this.lookupOwnerId(statement.value.argument.name);
+                        const argName = statement.value.argument.name;
+                        const oid = this.lookupOwnerId(argName);
                         if (oid) {
                             this.engine.checkUse(oid, loc);
                             this.engine.checkLifetimeEscape(
@@ -648,6 +649,16 @@ export class SecurityAnalyzer {
                                 fnOuterDepth,
                                 "returning reference to local variable",
                                 loc
+                            );
+                            break;
+                        }
+                        const declDepth = this.lookupOwnerDeclarationDepth(argName);
+                        if (declDepth > fnOuterDepth) {
+                            this.engine.diagnostics.error(
+                                "SEC002",
+                                `Dangling reference: '${argName}' does not live long enough (returning reference to local variable).`,
+                                loc,
+                                `Return the value directly instead of returning a reference '&${argName}' to a local stack variable.`
                             );
                             break;
                         }
@@ -1027,13 +1038,24 @@ export class SecurityAnalyzer {
                         (expression.value.op === "borrow" || expression.value.op === "addr") &&
                         expression.value.argument.kind === "Identifier"
                     ) {
-                        const borrowedOwnerId = this.lookupOwnerId(expression.value.argument.name);
+                        const srcName = expression.value.argument.name;
+                        const borrowedOwnerId = this.lookupOwnerId(srcName);
                         if (borrowedOwnerId) {
                             this.engine.checkLifetimeEscape(
                                 borrowedOwnerId,
                                 targetDeclDepth,
                                 `assigning reference into outer variable '${targetName}'`,
                                 loc
+                            );
+                        } else if (
+                            this.scopeBindings.some((s) => s.has(targetName)) &&
+                            this.lookupOwnerDeclarationDepth(srcName) > targetDeclDepth
+                        ) {
+                            this.engine.diagnostics.error(
+                                "SEC002",
+                                `Dangling reference: '${srcName}' does not live long enough (assigning reference into outer variable '${targetName}').`,
+                                loc,
+                                `Avoid storing a reference to shorter-lived local variable '${srcName}' inside '${targetName}'.`
                             );
                         }
                     } else if (
@@ -1218,13 +1240,20 @@ export class SecurityAnalyzer {
 
     private analyzeMatchArm(arm: MatchArmNode): void {
         this.pushScope();
-        if (arm.pattern.kind === "BindingPattern") {
-            this.bindOwner(arm.pattern.name, null);
-        } else if (arm.pattern.kind === "EnumPattern") {
-            for (const b of arm.pattern.bindings) {
-                this.bindOwner(b, null);
+        const bindPattern = (pattern: MatchArmNode["pattern"]): void => {
+            if (pattern.kind === "BindingPattern") {
+                this.bindOwner(pattern.name, null);
+            } else if (pattern.kind === "EnumPattern") {
+                for (const b of pattern.bindings) {
+                    this.bindOwner(b, null);
+                }
+            } else if (pattern.kind === "OrPattern") {
+                for (const sub of pattern.patterns) {
+                    bindPattern(sub);
+                }
             }
-        }
+        };
+        bindPattern(arm.pattern);
         if (arm.body.kind === "BlockStatement") {
             this.analyzeStatements(arm.body.statements);
         } else {

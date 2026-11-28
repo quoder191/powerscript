@@ -39,14 +39,15 @@ const WORKSPACE_PROJECTS_KEY = 'easyjs_workspace_projects_v1';
 const ACTIVE_PROJECT_ID_KEY = 'easyjs_active_project_v1';
 
 export function sanitizeFileName(raw: string): string {
-  const check = validateVirtualPath(raw);
+  const preCleaned = raw.trim().replace(/[<>:"\\|?*\x00-\x1f]/g, '_');
+  const check = validateVirtualPath(preCleaned);
   if (check.ok) {
     const clean = check.path;
     const base = clean.split('/').pop() ?? clean;
     if (base.includes('.')) return clean;
     return `${clean}.ejs`;
   }
-  const cleaned = raw.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  const cleaned = preCleaned.replace(/\//g, '_');
   if (!cleaned) return 'untitled.ejs';
   if (cleaned.includes('.')) return cleaned;
   return `${cleaned}.ejs`;

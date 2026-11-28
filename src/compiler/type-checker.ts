@@ -1020,7 +1020,13 @@ export class TypeChecker {
         this.checkExpression(expr.value);
         if (expr.target.kind === 'Identifier') {
           const entry = this.lookupVar(expr.target.name);
-          if (entry?.annotation && expr.operator === '=') {
+          if (entry && entry.isConst) {
+            this.typeError(
+              `Cannot reassign constant '${expr.target.name}'.`,
+              expr.line,
+              expr.column
+            );
+          } else if (entry?.annotation && expr.operator === '=') {
             const actual = this.inferExprType(expr.value);
             if (actual && !this.matchesAnnotation(entry.annotation, actual)) {
               this.typeError(
@@ -1047,14 +1053,34 @@ export class TypeChecker {
           }
         } else {
           this.checkExpression(expr.target);
-          if (expr.target.kind === 'MemberExpression' && expr.operator === '=') {
+          if (expr.target.kind === 'MemberExpression') {
             const objType =
               expr.target.object.kind === 'SelfExpression'
                 ? this.currentClassName
                 : this.inferExprType(expr.target.object);
             if (objType) {
               const resolved = this.resolveClassField(objType, expr.target.property);
-              if (resolved?.field.typeAnnotation) {
+              if (resolved && this.policy.checkMemberVisibility) {
+                if (resolved.field.visibility === 'priv' && this.currentClassName !== resolved.owner) {
+                  this.typeError(
+                    `Field '${resolved.owner}.${expr.target.property}' is private and cannot be modified outside '${resolved.owner}'.`,
+                    expr.line,
+                    expr.column
+                  );
+                } else if (
+                  resolved.field.visibility === 'prot' &&
+                  (!this.currentClassName ||
+                    (this.currentClassName !== resolved.owner &&
+                      !this.isSubclassOf(this.currentClassName, resolved.owner)))
+                ) {
+                  this.typeError(
+                    `Field '${resolved.owner}.${expr.target.property}' is protected and cannot be modified outside '${resolved.owner}' or its subclasses.`,
+                    expr.line,
+                    expr.column
+                  );
+                }
+              }
+              if (expr.operator === '=' && resolved?.field.typeAnnotation) {
                 const rhsType = this.inferExprType(expr.value);
                 if (rhsType && !this.matchesAnnotation(resolved.field.typeAnnotation, rhsType)) {
                   this.typeError(
@@ -1131,16 +1157,25 @@ export class TypeChecker {
           if (objType && this.classes.has(objType)) {
             const resolved = this.resolveClassMethod(objType, expr.callee.property);
             if (resolved) {
-              if (
-                this.policy.checkMemberVisibility &&
-                resolved.method.visibility === 'priv' &&
-                this.currentClassName !== resolved.owner
-              ) {
-                this.typeError(
-                  `Method '${resolved.owner}.${expr.callee.property}()' is private and cannot be accessed outside '${resolved.owner}'.`,
-                  expr.line,
-                  expr.column
-                );
+              if (this.policy.checkMemberVisibility) {
+                if (resolved.method.visibility === 'priv' && this.currentClassName !== resolved.owner) {
+                  this.typeError(
+                    `Method '${resolved.owner}.${expr.callee.property}()' is private and cannot be accessed outside '${resolved.owner}'.`,
+                    expr.line,
+                    expr.column
+                  );
+                } else if (
+                  resolved.method.visibility === 'prot' &&
+                  (!this.currentClassName ||
+                    (this.currentClassName !== resolved.owner &&
+                      !this.isSubclassOf(this.currentClassName, resolved.owner)))
+                ) {
+                  this.typeError(
+                    `Method '${resolved.owner}.${expr.callee.property}()' is protected and cannot be accessed outside '${resolved.owner}' or its subclasses.`,
+                    expr.line,
+                    expr.column
+                  );
+                }
               }
               this.validateCallArguments(
                 `${objType}.${resolved.method.name}`,
@@ -1223,17 +1258,25 @@ export class TypeChecker {
             : this.inferExprType(expr.object);
         if (objType && this.classes.has(objType)) {
           const resolvedField = this.resolveClassField(objType, expr.property);
-          if (
-            resolvedField &&
-            this.policy.checkMemberVisibility &&
-            resolvedField.field.visibility === 'priv' &&
-            this.currentClassName !== resolvedField.owner
-          ) {
-            this.typeError(
-              `Field '${resolvedField.owner}.${expr.property}' is private and cannot be accessed outside '${resolvedField.owner}'.`,
-              expr.line,
-              expr.column
-            );
+          if (resolvedField && this.policy.checkMemberVisibility) {
+            if (resolvedField.field.visibility === 'priv' && this.currentClassName !== resolvedField.owner) {
+              this.typeError(
+                `Field '${resolvedField.owner}.${expr.property}' is private and cannot be accessed outside '${resolvedField.owner}'.`,
+                expr.line,
+                expr.column
+              );
+            } else if (
+              resolvedField.field.visibility === 'prot' &&
+              (!this.currentClassName ||
+                (this.currentClassName !== resolvedField.owner &&
+                  !this.isSubclassOf(this.currentClassName, resolvedField.owner)))
+            ) {
+              this.typeError(
+                `Field '${resolvedField.owner}.${expr.property}' is protected and cannot be accessed outside '${resolvedField.owner}' or its subclasses.`,
+                expr.line,
+                expr.column
+              );
+            }
           }
         }
         return;
@@ -1254,6 +1297,16 @@ export class TypeChecker {
         return;
 
       case 'UpdateExpression':
+        if (expr.argument.kind === 'Identifier') {
+          const entry = this.lookupVar(expr.argument.name);
+          if (entry && entry.isConst) {
+            this.typeError(
+              `Cannot reassign constant '${expr.argument.name}'.`,
+              expr.line,
+              expr.column
+            );
+          }
+        }
         this.checkExpression(expr.argument);
         return;
 
@@ -1294,22 +1347,30 @@ export class TypeChecker {
         this.checkExpression(expr.end);
         return;
 
-      case 'MatchExpression':
+      case 'MatchExpression': {
         this.checkExpression(expr.subject);
-        for (const arm of expr.arms) {
-          this.pushScope();
-          if (arm.pattern.kind === 'BindingPattern') {
-            this.declareVar(arm.pattern.name, {
-              inferred: this.inferExprType(expr.subject),
+        const subjectType = this.inferExprType(expr.subject);
+        const declarePattern = (pattern: typeof expr.arms[number]['pattern']): void => {
+          if (pattern.kind === 'BindingPattern') {
+            this.declareVar(pattern.name, {
+              inferred: subjectType,
               mutable: false,
               isConst: false,
               isPointer: false,
             });
-          } else if (arm.pattern.kind === 'EnumPattern') {
-            for (const b of arm.pattern.bindings) {
+          } else if (pattern.kind === 'EnumPattern') {
+            for (const b of pattern.bindings) {
               this.declareVar(b, { mutable: false, isConst: false, isPointer: false });
             }
+          } else if (pattern.kind === 'OrPattern') {
+            for (const sub of pattern.patterns) {
+              declarePattern(sub);
+            }
           }
+        };
+        for (const arm of expr.arms) {
+          this.pushScope();
+          declarePattern(arm.pattern);
           if (arm.body.kind === 'BlockStatement') {
             this.checkBlock(arm.body, false);
           } else {
@@ -1318,6 +1379,7 @@ export class TypeChecker {
           this.popScope();
         }
         return;
+      }
 
       case 'Identifier':
       case 'Literal':

@@ -698,7 +698,11 @@ export class ASTInterpreter {
           : stmt.pointerMode === 'ptr' || stmt.pointerMode === 'unique' || stmt.pointerMode === 'weak'
             ? null
             : this.defaultForType(stmt.typeAnnotation?.name);
-        if (stmt.pointerMode === 'own' && (!val || (val as Record<string, unknown>).__ptrKind !== 'own')) {
+        if (
+          stmt.pointerMode === 'own' &&
+          stmt.initializer?.kind !== 'PointerExpression' &&
+          (!val || ((val as Record<string, unknown>).__ptrKind !== 'own' && (val as Record<string, unknown>).__ptrKind !== 'unique'))
+        ) {
           val = this.makeOwn(val, stmt.name);
         } else if (stmt.pointerMode === 'shared' && (!val || (val as Record<string, unknown>).__ptrKind !== 'shared')) {
           val = this.makeShared(val, stmt.name);
@@ -1144,7 +1148,9 @@ export class ASTInterpreter {
           const obj = (await this.evalExpr(expr.target.object, env)) as Record<string, unknown>;
           const targetObj = obj && (obj as unknown as EjsInstance).__isEjsInstance
             ? (obj as unknown as EjsInstance).fields
-            : obj;
+            : obj && (obj as unknown as EjsClassDef).__isEjsClass
+              ? (obj as unknown as EjsClassDef).staticProps
+              : obj;
           const finalVal = expr.operator === '='
             ? rhs
             : this.applyCompoundOp(expr.operator, targetObj[expr.target.property], rhs);
@@ -1642,7 +1648,42 @@ export class ASTInterpreter {
       throw new Error(`MethodError: Class '${clsDef.name}' has no static method '${method}()'`);
     }
 
-    if (typeof obj === 'object' && !Array.isArray(obj) && !(obj instanceof Set)) {
+    if (obj instanceof EjsStack || obj instanceof EjsQueue) {
+      const fn = (obj as unknown as Record<string, unknown>)[method];
+      if (typeof fn === 'function') {
+        return (fn as (...xs: unknown[]) => unknown).apply(obj, args);
+      }
+      throw new Error(`MethodError: '${obj instanceof EjsStack ? 'Stack' : 'Queue'}' has no method '${method}()'`);
+    }
+
+    if (obj instanceof Set) {
+      switch (method) {
+        case 'append':
+        case 'add':
+          obj.add(args[0]);
+          return obj;
+        case 'remove':
+        case 'delete':
+          return obj.delete(args[0]);
+        case 'has':
+        case 'contains':
+          return obj.has(args[0]);
+        case 'len':
+        case 'length':
+        case 'size':
+          return obj.size;
+        case 'isEmpty':
+          return obj.size === 0;
+        case 'clear':
+          obj.clear();
+          return obj;
+        case 'toArray':
+          return Array.from(obj);
+      }
+      throw new Error(`MethodError: 'Set' has no method '${method}()'`);
+    }
+
+    if (typeof obj === 'object' && !Array.isArray(obj)) {
       const o = obj as Record<string, unknown>;
       if (Object.prototype.hasOwnProperty.call(o, method) && typeof o[method] === 'function') {
         return await (o[method] as (...xs: unknown[]) => unknown).apply(obj, args);
@@ -1926,6 +1967,17 @@ export class ASTInterpreter {
       case 'BindingPattern':
         env.define(pattern.name, subject, false, 'match');
         return true;
+      case 'OrPattern':
+        for (const sub of pattern.patterns) {
+          const subEnv = new Environment(env, 'match_or');
+          if (this.matchPattern(sub, subject, subEnv)) {
+            for (const [k, b] of subEnv.values.entries()) {
+              env.values.set(k, b);
+            }
+            return true;
+          }
+        }
+        return false;
     }
   }
 
@@ -2077,7 +2129,9 @@ export class ASTInterpreter {
         setter: (v) => {
           const targetObj = obj && (obj as unknown as EjsInstance).__isEjsInstance
             ? (obj as unknown as EjsInstance).fields
-            : obj;
+            : obj && (obj as unknown as EjsClassDef).__isEjsClass
+              ? (obj as unknown as EjsClassDef).staticProps
+              : obj;
           targetObj[prop] = v;
         },
       };
@@ -2409,7 +2463,7 @@ export class ASTInterpreter {
       if (t.moved) throw new Error(`RuntimeRuleError: Dangling borrow '${p.name}' (owner moved)`);
       return t.value;
     }
-    if ((p.__ptrKind === 'ptr' || p.__ptrKind === 'unique') && typeof p.get === 'function') {
+    if ((p.__ptrKind === 'ptr' || p.__ptrKind === 'unique' || p.__ptrKind === 'shared') && typeof p.get === 'function') {
       return (p.get as () => unknown)();
     }
     if (!p.alive) throw new Error(`RuntimeRuleError: Dereference of dropped pointer '${p.name}'`);
@@ -2421,7 +2475,7 @@ export class ASTInterpreter {
     const p = ptr as Record<string, unknown> | null;
     if (!p || !p.__ptrKind) throw new Error('RuntimeRuleError: Cannot dereference-assign non-pointer');
     if (p.__ptrKind === 'ref') throw new Error(`RuntimeRuleError: Cannot mutate through immutable rule reference '${p.name}'`);
-    if ((p.__ptrKind === 'ptr' || p.__ptrKind === 'unique') && typeof p.set === 'function') {
+    if ((p.__ptrKind === 'ptr' || p.__ptrKind === 'unique' || p.__ptrKind === 'shared') && typeof p.set === 'function') {
       (p.set as (v: unknown) => unknown)(val);
       return;
     }
@@ -2798,6 +2852,7 @@ export class ASTInterpreter {
     const ygNs = this.yourgui.createNamespace();
     def('yourgui', ygNs);
     for (const helper of [
+      'title', 'css',
       'button', 'text', 'heading', 'image', 'link', 'textarea', 'checkbox', 'radio',
       'video', 'audio', 'select', 'option', 'section', 'container', 'line',
       'row', 'column', 'grid', 'form',
@@ -3010,7 +3065,7 @@ export class ASTInterpreter {
     def('str', env.get('toStr'));
     def('toText', env.get('toStr'));
     def('toBool', (x: unknown) => Boolean(x));
-    def('typeOf', inferRuntimeType);
+    def('typeOf', (v: unknown) => (typeof v === 'string' ? 'text' : inferRuntimeType(v)));
     def('assert', (c: unknown, m = 'Assertion failed') => { if (!c) throw new Error('AssertionError: ' + m); return true; });
     def('abs', Math.abs);
     def('round', Math.round);

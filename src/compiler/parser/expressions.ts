@@ -972,6 +972,20 @@ function parseMatchPattern(p: Parser): MatchPattern {
   // Optional `case` keyword for readability
   p.match(TokenType.Case);
 
+  const first = parseSingleMatchPattern(p);
+  if (!p.check(TokenType.Pipe)) {
+    return first;
+  }
+
+  const patterns: MatchPattern[] = [first];
+  while (p.match(TokenType.Pipe)) {
+    p.skipNewlines();
+    patterns.push(parseSingleMatchPattern(p));
+  }
+  return { kind: 'OrPattern', patterns };
+}
+
+function parseSingleMatchPattern(p: Parser): MatchPattern {
   if (p.match(TokenType.Default)) {
     return { kind: 'WildcardPattern' };
   }

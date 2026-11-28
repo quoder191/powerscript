@@ -24,6 +24,7 @@ import {
   type PartialCompilerSecurityPolicy,
 } from './security-policy.ts';
 import { resolveRelativeVirtualPath } from './module-fs.ts';
+import { resolveNativeStdlib } from './stdlib/native/index.ts';
 
 const MAX_CAPABILITY_DEPTH = 200;
 const MAX_CAPABILITY_NODES = 25000;
@@ -184,6 +185,31 @@ export class CapabilitySecurityManager {
         return true;
       }
     }
+
+    const ALLOWED_BUILTIN_MODULES = new Set([
+      'stdlib/math', 'math',
+      'stdlib/json', 'json',
+      'stdlib/regex', 'regex',
+      'stdlib/crypto', 'crypto',
+      'stdlib/datetime', 'datetime',
+      'stdlib/db', 'db',
+      'stdlib/server', 'server',
+      'stdlib/ui', 'ui',
+      'stdlib/http', 'http',
+      'stdlib/stack', 'stack',
+      'stdlib/yourgui', 'yourgui',
+    ]);
+
+    if (
+      /^(?:stdlib\/)?(?:physics|power_engine|power-engine|powerengine|rigidbody|softbody|collision)(?:\/|$)/.test(modLower)
+    ) {
+      return true;
+    }
+
+    if (modLower.startsWith('stdlib/')) {
+      return !ALLOWED_BUILTIN_MODULES.has(modLower) && !resolveNativeStdlib(rawMod);
+    }
+
     return false;
   }
 
@@ -978,15 +1004,20 @@ export class CapabilitySecurityManager {
         this.popScope();
         return;
 
-      case 'MatchExpression':
+      case 'MatchExpression': {
         this.visitExpression(expr.subject);
+        const declarePattern = (pattern: typeof expr.arms[number]['pattern']): void => {
+          if (pattern.kind === 'BindingPattern') {
+            this.declare(pattern.name);
+          } else if (pattern.kind === 'EnumPattern') {
+            for (const b of pattern.bindings) this.declare(b);
+          } else if (pattern.kind === 'OrPattern') {
+            for (const sub of pattern.patterns) declarePattern(sub);
+          }
+        };
         for (const arm of expr.arms) {
           this.pushScope();
-          if (arm.pattern.kind === 'BindingPattern') {
-            this.declare(arm.pattern.name);
-          } else if (arm.pattern.kind === 'EnumPattern') {
-            for (const b of arm.pattern.bindings) this.declare(b);
-          }
+          declarePattern(arm.pattern);
           if (arm.body.kind === 'BlockStatement') {
             this.visitBlock(arm.body);
           } else {
@@ -995,6 +1026,7 @@ export class CapabilitySecurityManager {
           this.popScope();
         }
         return;
+      }
 
       case 'Literal':
       case 'SelfExpression':

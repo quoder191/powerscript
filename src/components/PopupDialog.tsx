@@ -15,7 +15,9 @@ interface PopupDialogProps {
 }
 
 export function PopupDialog({ request }: PopupDialogProps) {
-  const [promptInput, setPromptInput] = useState('');
+  const [promptInput, setPromptInput] = useState(() =>
+    request?.kind === 'prompt' ? request.defaultValue : ''
+  );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const okButtonRef = useRef<HTMLButtonElement | null>(null);
 

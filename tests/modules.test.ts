@@ -60,7 +60,7 @@ export fn greet(who: str) -> str {
           `Expected ./helper.js ESM specifier in src/main.js, got:\n${compiled.compiledFiles['src/main.js']}`
         );
 
-        const asyncRun = await runProjectAsync(files, 'src/main.ejs');
+        const asyncRun = await runProjectAsync(files, 'src/main.ejs', { ephemeral: true });
         assert(asyncRun.execution && !asyncRun.execution.error, `Async run failed: ${asyncRun.execution?.error}`);
         assert(asyncRun.execution?.logs.join('|') === 'Hi World 2', `Unexpected async logs: ${asyncRun.execution?.logs.join('|')}`);
 
@@ -104,7 +104,7 @@ export fn renderNode(name: str) -> str {
           'Emits accurate relative ESM import specifier across nested folders'
         );
 
-        const asyncRun = await runProjectAsync(files, 'main.ejs');
+        const asyncRun = await runProjectAsync(files, 'main.ejs', { ephemeral: true });
         assert(asyncRun.execution?.logs.join('|') === 'NODE:CoreNode:10', `Async mismatch: ${asyncRun.execution?.logs.join('|')}`);
 
         const interpRun = await runProjectInterpreted(files, 'main.ejs');
@@ -154,7 +154,7 @@ export default class Calc {
 `,
         };
 
-        const asyncRun = await runProjectAsync(files, 'app.ejs');
+        const asyncRun = await runProjectAsync(files, 'app.ejs', { ephemeral: true });
         assert(asyncRun.execution && !asyncRun.execution.error, `Async error: ${asyncRun.execution?.error}`);
         assert(
           asyncRun.execution?.logs.join('|') === '20 9 3 Hello Ada 7 12',

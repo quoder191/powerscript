@@ -1192,27 +1192,34 @@ export class Transformer {
 
       case 'MatchExpression': {
         const subject = this.transformExpression(expr.subject);
-        const arms = expr.arms.map((arm) => {
-          this.pushScope();
-          if (arm.pattern.kind === 'EnumPattern') {
-            for (const b of arm.pattern.bindings) {
+        const declarePattern = (pattern: typeof expr.arms[number]['pattern'], line: number, column: number): void => {
+          if (pattern.kind === 'EnumPattern') {
+            for (const b of pattern.bindings) {
               this.declareSymbol({
                 name: b,
                 kind: 'variable',
                 mutable: false,
-                line: arm.line,
-                column: arm.column,
+                line,
+                column,
               });
             }
-          } else if (arm.pattern.kind === 'BindingPattern') {
+          } else if (pattern.kind === 'BindingPattern') {
             this.declareSymbol({
-              name: arm.pattern.name,
+              name: pattern.name,
               kind: 'variable',
               mutable: false,
-              line: arm.line,
-              column: arm.column,
+              line,
+              column,
             });
+          } else if (pattern.kind === 'OrPattern') {
+            for (const sub of pattern.patterns) {
+              declarePattern(sub, line, column);
+            }
           }
+        };
+        const arms = expr.arms.map((arm) => {
+          this.pushScope();
+          declarePattern(arm.pattern, arm.line, arm.column);
           const body =
             arm.body.kind === 'BlockStatement'
               ? this.transformBlock(arm.body, false)

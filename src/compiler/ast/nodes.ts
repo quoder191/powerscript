@@ -490,7 +490,8 @@ export type MatchPattern =
   | { kind: 'LiteralPattern'; value: string | number | boolean | null }
   | { kind: 'RangePattern'; start: number; end: number; inclusive: boolean }
   | { kind: 'EnumPattern'; enumName?: string; variant: string; bindings: string[] }
-  | { kind: 'BindingPattern'; name: string };
+  | { kind: 'BindingPattern'; name: string }
+  | { kind: 'OrPattern'; patterns: MatchPattern[] };
 
 export interface MatchArmNode extends SourcePosition {
   pattern: MatchPattern;

@@ -484,6 +484,14 @@ async function runInBrowserIframeSandbox(
   const logs: string[] = [];
   const channel = new MessageChannel();
   let disposed = false;
+  let settled = false;
+  let resolvePromise!: (res: ExecutionResult | null) => void;
+
+  const settle = (res: ExecutionResult | null) => {
+    if (settled) return;
+    settled = true;
+    resolvePromise(res);
+  };
 
   const cleanup = () => {
     if (disposed) return;
@@ -501,6 +509,12 @@ async function runInBrowserIframeSandbox(
     if (activeSandboxIframeCleanup === cleanup) {
       activeSandboxIframeCleanup = null;
     }
+    settle({
+      logs,
+      pointerEvents: [],
+      durationMs: Number((performance.now() - start).toFixed(2)),
+      haltedByExit: true,
+    });
   };
 
   if (!options.ephemeral) {
@@ -509,20 +523,22 @@ async function runInBrowserIframeSandbox(
 
   if (options.signal) {
     if (options.signal.aborted) {
-      cleanup();
+      try { channel.port1.close(); } catch {}
+      try { iframe.remove(); } catch {}
       return { logs: [], pointerEvents: [], durationMs: 0, haltedByExit: true };
     }
     options.signal.addEventListener('abort', cleanup, { once: true });
   }
 
   return new Promise<ExecutionResult | null>((resolve) => {
+    resolvePromise = resolve;
     let handshakeResolved = false;
 
     const readyTimer = window.setTimeout(() => {
       if (!handshakeResolved) {
         window.removeEventListener('message', onWindowMessage);
+        settle(null);
         cleanup();
-        resolve(null);
       }
     }, 800);
 
@@ -644,32 +660,40 @@ async function runInBrowserIframeSandbox(
           msg.hasInteractiveGui && (meta.visualOutputs ?? []).some((v) => v.kind === 'yourgui')
         );
         if (!keepAliveForGui) {
+          settle({
+            logs: finalLogs,
+            pointerEvents: meta.pointerEvents ?? [],
+            visualOutputs: meta.visualOutputs ?? [],
+            registeredRoutes: meta.registeredRoutes ?? [],
+            durationMs,
+          });
           cleanup();
+        } else {
+          settle({
+            logs: finalLogs,
+            pointerEvents: meta.pointerEvents ?? [],
+            visualOutputs: meta.visualOutputs ?? [],
+            registeredRoutes: meta.registeredRoutes ?? [],
+            durationMs,
+          });
         }
-        resolve({
-          logs: finalLogs,
-          pointerEvents: meta.pointerEvents ?? [],
-          visualOutputs: meta.visualOutputs ?? [],
-          registeredRoutes: meta.registeredRoutes ?? [],
-          durationMs,
-        });
         return;
       }
 
       if (msg.type === 'error') {
         const durationMs = Number((performance.now() - start).toFixed(2));
         const finalLogs = Array.isArray(msg.logs) ? (msg.logs as string[]) : logs;
-        cleanup();
         if (msg.isExitSignal) {
-          resolve({ logs: finalLogs, pointerEvents: [], durationMs, haltedByExit: true });
+          settle({ logs: finalLogs, pointerEvents: [], durationMs, haltedByExit: true });
         } else {
-          resolve({
+          settle({
             logs: finalLogs,
             pointerEvents: [],
             durationMs,
             error: String(msg.message ?? 'Sandbox runtime error'),
           });
         }
+        cleanup();
       }
     };
 

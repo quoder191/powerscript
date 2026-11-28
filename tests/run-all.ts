@@ -6,6 +6,15 @@ import { runModuleSystemTests } from './modules.test.ts';
 import { runNativeStdlibAlgorithmTests } from './stdlib.algorithms.test.ts';
 import { runAdversarialSecurityTests } from './security.adversarial.test.ts';
 import { runServerAdversarialTests } from './server.security.test.ts';
+import { runOopAdvancedTests } from './oop.advanced.test.ts';
+import { runLowLevelPointerTests } from './lowlevel.pointers.test.ts';
+import { runTypeCheckerOptimizerTests } from './typechecker.optimizer.test.ts';
+import { runInterpreterDebuggerTests } from './interpreter.debugger.test.ts';
+import { runCoreStdlibTests } from './stdlib.core.test.ts';
+import { runDeepAlgorithmTests } from './algorithms.deep.test.ts';
+import { runLexerParserEdgeTests } from './lexer.parser.edge.test.ts';
+import { runVfsUtilsTests } from './vfs.utils.test.ts';
+import { runComponentRenderTests } from './components.render.test.tsx';
 
 export interface SuiteSummary {
   suite: string;
@@ -24,10 +33,19 @@ export async function runAllPowerScriptTests(): Promise<{
   const suites = [
     { name: 'Lexer', fn: runLexerTests },
     { name: 'Parser', fn: runParserTests },
+    { name: 'Lexer & Parser Edge Cases', fn: runLexerParserEdgeTests },
     { name: 'Transformer', fn: runTransformerTests },
     { name: 'Generator', fn: runGeneratorTests },
     { name: 'Modules & Exports', fn: runModuleSystemTests },
+    { name: 'OOP & Advanced Language', fn: runOopAdvancedTests },
+    { name: 'Low-Level & Pointers', fn: runLowLevelPointerTests },
+    { name: 'TypeChecker, Optimizer & Formatter', fn: runTypeCheckerOptimizerTests },
+    { name: 'Interpreter, Debugger & YourGUI', fn: runInterpreterDebuggerTests },
+    { name: 'Core Stdlib & Runtime', fn: runCoreStdlibTests },
     { name: 'Native Stdlib Algorithms', fn: runNativeStdlibAlgorithmTests },
+    { name: 'Algorithms Deep & Edge Cases', fn: runDeepAlgorithmTests },
+    { name: 'VFS, HTTP & Storage Utils', fn: runVfsUtilsTests },
+    { name: 'UI Component Rendering', fn: runComponentRenderTests },
     { name: 'Language & AST Security', fn: runAdversarialSecurityTests },
     { name: 'Server & OS Sandbox Security', fn: runServerAdversarialTests },
   ];

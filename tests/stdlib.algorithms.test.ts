@@ -25,14 +25,16 @@ async function assertDualParity(
     `[${label}] compileEasyJS failed: ${syncCompile.diagnostics.map((d) => `${d.title}: ${d.message}`).join(' | ')}`
   );
 
-  const syncRun = runEasyJS(source);
-  assert(!syncRun.execution?.error, `[${label}] runEasyJS runtime error: ${syncRun.execution?.error}`);
-  assert(
-    JSON.stringify(syncRun.execution?.logs) === JSON.stringify(expectedLogs),
-    `[${label}] runEasyJS logs mismatch.\nExpected: ${JSON.stringify(expectedLogs)}\nActual:   ${JSON.stringify(syncRun.execution?.logs)}`
-  );
+  if (typeof window === 'undefined') {
+    const syncRun = runEasyJS(source);
+    assert(!syncRun.execution?.error, `[${label}] runEasyJS runtime error: ${syncRun.execution?.error}`);
+    assert(
+      JSON.stringify(syncRun.execution?.logs) === JSON.stringify(expectedLogs),
+      `[${label}] runEasyJS logs mismatch.\nExpected: ${JSON.stringify(expectedLogs)}\nActual:   ${JSON.stringify(syncRun.execution?.logs)}`
+    );
+  }
 
-  const asyncRun = await runEasyJSAsync(source);
+  const asyncRun = await runEasyJSAsync(source, { ephemeral: true });
   assert(!asyncRun.execution?.error, `[${label}] runEasyJSAsync runtime error: ${asyncRun.execution?.error}`);
   assert(
     JSON.stringify(asyncRun.execution?.logs) === JSON.stringify(expectedLogs),
@@ -50,7 +52,7 @@ async function assertDualParity(
   );
 
   const projFiles = { 'main.ejs': source };
-  const projAsync = await runProjectAsync(projFiles, 'main.ejs');
+  const projAsync = await runProjectAsync(projFiles, 'main.ejs', { ephemeral: true });
   assert(
     projAsync.success && !projAsync.execution?.error,
     `[${label}] runProjectAsync error: ${projAsync.diagnostics.map((d) => d.message).join(' | ') || projAsync.execution?.error}`

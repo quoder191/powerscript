@@ -914,6 +914,7 @@ ${MODULES_STDLIB_SOURCE}
       };
 
       const own = (value, name = "own") => {
+        if (value && typeof value === "object" && value.__ptrKind === "own") return value;
         const cell = { __ptrKind: "own", name, value, alive: true, moved: false };
         pointerEvents.push({ op: "own", name, state: "active", detail: formatVal(value) });
         return cell;
@@ -945,6 +946,7 @@ ${MODULES_STDLIB_SOURCE}
       };
 
       const share = (value, name = "shared") => {
+        if (value && typeof value === "object" && value.__ptrKind === "shared") return value;
         const addr = nextHexAddr();
         const cell = {
           __ptrKind: "shared",
@@ -1018,7 +1020,7 @@ ${MODULES_STDLIB_SOURCE}
           if (ptr.target.moved) throw new Error(\`RuntimeRuleError: Dangling borrow '\${ptr.name}' (owner moved)\`);
           return ptr.target.value;
         }
-        if (ptr.__ptrKind === "ptr" || ptr.__ptrKind === "unique") {
+        if (ptr.__ptrKind === "ptr" || ptr.__ptrKind === "unique" || ptr.__ptrKind === "shared") {
           return ptr.get();
         }
         if (!ptr.alive) throw new Error(\`RuntimeRuleError: Dereference of dropped pointer '\${ptr.name}'\`);
@@ -1122,6 +1124,7 @@ const {
   sizeof, addressOf, addr, browserLocation, NULL
 } = __ejs;
 const {
+  title, css,
   button, text, heading, image, link, textarea, checkbox, radio,
   video, audio, select, option, section, container, line, row, column, grid, form,
   dom, byId, getById, selectId, render, mount,

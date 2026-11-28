@@ -368,7 +368,14 @@ export class Generator {
       initExpr = `__ejs.own(${initExpr}, ${JSON.stringify(stmt.name)})`;
     } else if (
       stmt.pointerMode === 'shared' &&
-      stmt.initializer.kind !== 'PointerExpression'
+      stmt.initializer.kind !== 'PointerExpression' &&
+      !(
+        stmt.initializer.kind === 'CallExpression' &&
+        stmt.initializer.callee.kind === 'Identifier' &&
+        (stmt.initializer.callee.name === 'make_shared' ||
+          stmt.initializer.callee.name === 'shared_ptr' ||
+          stmt.initializer.callee.name === 'share')
+      )
     ) {
       initExpr = `__ejs.share(${initExpr}, ${JSON.stringify(stmt.name)})`;
     } else if (stmt.pointerMode === 'ref') {
@@ -1138,11 +1145,11 @@ export class Generator {
         }
 
         if (expr.callee.kind === 'Identifier') {
-          const fnName = expr.callee.name;
+          const fnName = expr.callee.name === 'Set' ? '__ejs.Set' : expr.callee.name;
           const callStr = `${fnName}(${argsList})`;
           if (
             this.interactiveAsync &&
-            (INTERACTIVE_IO_FUNCTIONS.has(fnName) || this.asyncFunctions.has(fnName))
+            (INTERACTIVE_IO_FUNCTIONS.has(expr.callee.name) || this.asyncFunctions.has(expr.callee.name))
           ) {
             return `(await ${callStr})`;
           }
@@ -1168,7 +1175,8 @@ export class Generator {
           const valArg = expr.args.length > 0 ? this.emitExpression(expr.args[0]) : this.defaultValueForType(expr.className);
           return `__ejs.allocSingle(${valArg}, ${JSON.stringify(expr.className)})`;
         }
-        return `new ${expr.className}(${expr.args.map((a) => this.emitExpression(a)).join(', ')})`;
+        const clsName = expr.className === 'Set' ? '__ejs.Set' : expr.className;
+        return `new ${clsName}(${expr.args.map((a) => this.emitExpression(a)).join(', ')})`;
       }
 
       case 'StructInitExpression': {
@@ -1228,6 +1236,32 @@ export class Generator {
     }
   }
 
+  private emitMatchCondition(subjVar: string, pattern: MatchArmNode['pattern']): string {
+    switch (pattern.kind) {
+      case 'WildcardPattern':
+      case 'BindingPattern':
+        return 'true';
+      case 'LiteralPattern': {
+        const lit =
+          typeof pattern.value === 'string'
+            ? JSON.stringify(pattern.value)
+            : String(pattern.value);
+        return `(${subjVar} === ${lit})`;
+      }
+      case 'RangePattern': {
+        const cmp = pattern.inclusive ? '<=' : '<';
+        return `(${subjVar} >= ${pattern.start} && ${subjVar} ${cmp} ${pattern.end})`;
+      }
+      case 'EnumPattern': {
+        const enumName = pattern.enumName ? JSON.stringify(pattern.enumName) : 'null';
+        const variant = JSON.stringify(pattern.variant);
+        return `(__ejs.matchEnum(${subjVar}, ${enumName}, ${variant}))`;
+      }
+      case 'OrPattern':
+        return `(${pattern.patterns.map((sub) => this.emitMatchCondition(subjVar, sub)).join(' || ')})`;
+    }
+  }
+
   private emitMatchExpression(subject: ExpressionNode, arms: MatchArmNode[]): string {
     const subjVar = this.nextTemp('__match');
     const lines: string[] = [`((${subjVar}) => {`];
@@ -1254,6 +1288,9 @@ export class Generator {
         lines.push(
           `  ${prefix} (${subjVar} >= ${arm.pattern.start} && ${subjVar} ${cmp} ${arm.pattern.end}) { ${armBody} }`
         );
+      } else if (arm.pattern.kind === 'OrPattern') {
+        const cond = this.emitMatchCondition(subjVar, arm.pattern);
+        lines.push(`  ${prefix} ${cond} { ${armBody} }`);
       } else if (arm.pattern.kind === 'EnumPattern') {
         const enumName = arm.pattern.enumName ? JSON.stringify(arm.pattern.enumName) : 'null';
         const variant = JSON.stringify(arm.pattern.variant);
