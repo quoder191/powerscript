@@ -27,6 +27,12 @@ import {
   SecurityPolicyManager,
   type CompilerSecurityPolicy,
 } from '../security-policy.ts';
+import {
+  createRealtimeDatabase,
+  getGlobalRealtimeDb,
+  RealTimeDatabase,
+  type QueryOptions,
+} from '../stdlib/realtimeDb.ts';
 
 class ReturnSignal {
   public readonly value: unknown;
@@ -395,7 +401,7 @@ export class ASTInterpreter {
   private readonly routes: Array<{ method: string; path: string; handler: unknown }> = [];
   private readonly callStack: CallFrame[] = [];
   private readonly memoryVfs = new Map<string, string>();
-  private readonly memoryDb = new Map<string, Array<Record<string, unknown>>>();
+  private readonly realtimeDb: RealTimeDatabase;
   private readonly installedPkgs = new Map<string, Record<string, unknown>>();
   private readonly activeTimeouts = new Set<ReturnType<typeof setTimeout>>();
   private readonly activeIntervals = new Set<ReturnType<typeof setInterval>>();
@@ -424,6 +430,9 @@ export class ASTInterpreter {
 
   constructor(options: InterpreterOptions = {}) {
     this.options = options;
+    this.realtimeDb = options.ephemeral
+      ? createRealtimeDatabase({ ephemeral: true })
+      : getGlobalRealtimeDb();
     this.currentModulePath = options.entryFilePath ?? '<entry>';
     const pm = new SecurityPolicyManager(options.securityPolicy);
     this.securityPolicy = pm.policy;
@@ -3332,59 +3341,93 @@ export class ASTInterpreter {
       set: (init: unknown[] = []) => new Set(init),
     });
 
-    // Built-in DB (isolated sandbox memory), HTTP Server, Visual UI, Package Manager
-    const loadTable = (t: string) => {
-      if (this.memoryDb.has(t)) return this.memoryDb.get(t)!;
-      const empty: Array<Record<string, unknown>> = [];
-      this.memoryDb.set(t, empty);
-      return empty;
-    };
-    const saveTable = (t: string, rows: Array<Record<string, unknown>>) => {
-      this.memoryDb.set(t, rows);
-    };
+    // Built-in Real-Time Persistent Database & Live Subscriptions
+    const db = this.realtimeDb;
     def('db', {
-      save: (table: string, rec: Record<string, unknown>) => {
-        const rows = loadTable(String(table));
-        const copy = { ...rec };
-        if (copy.id === undefined) copy.id = rows.length + 1;
-        rows.push(copy);
-        saveTable(String(table), rows);
-        return copy;
-      },
-      insert: (table: string, rec: Record<string, unknown>) => (env.get('db') as { save: (t: string, r: Record<string, unknown>) => unknown }).save(table, rec),
-      all: (table: string) => loadTable(String(table)).map((r) => ({ ...r })),
+      save: (table: string, rec: Record<string, unknown>) => db.save(String(table), rec),
+      insert: (table: string, rec: Record<string, unknown>) => db.save(String(table), rec),
+      saveMany: (table: string, recs: unknown[]) => db.saveMany(String(table), recs),
+      insertMany: (table: string, recs: unknown[]) => db.saveMany(String(table), recs),
+      all: (table: string) => db.all(String(table)),
       find: async (table: string, query?: unknown) => {
-        const rows = loadTable(String(table));
-        if (query === undefined) return rows.map((r) => ({ ...r }));
         if (typeof query === 'function' || (query && (query as EjsCallable).__isEjsFn)) {
+          const rows = db.all(String(table));
           const out: Array<Record<string, unknown>> = [];
           for (const r of rows) {
             if (this.isTruthy(await this.invokeCallableValue(query, [r], 0))) out.push({ ...r });
           }
           return out;
         }
-        if (typeof query === 'object' && query !== null) {
-          const entries = Object.entries(query);
-          return rows.filter((r) => entries.every(([k, v]) => r[k] === v)).map((r) => ({ ...r }));
+        return db.find(String(table), query);
+      },
+      findOne: async (table: string, query?: unknown) => {
+        if (typeof query === 'function' || (query && (query as EjsCallable).__isEjsFn)) {
+          const rows = db.all(String(table));
+          for (const r of rows) {
+            if (this.isTruthy(await this.invokeCallableValue(query, [r], 0))) return { ...r };
+          }
+          return null;
         }
-        return rows.filter((r) => r.id === query).map((r) => ({ ...r }));
+        return db.findOne(String(table), query);
       },
-      update: (table: string, id: unknown, patch: Record<string, unknown>) => {
-        const rows = loadTable(String(table));
-        const idx = rows.findIndex((r) => r.id === id);
-        if (idx === -1) return null;
-        rows[idx] = { ...rows[idx], ...patch };
-        saveTable(String(table), rows);
-        return { ...rows[idx] };
+      findById: (table: string, id: unknown) => db.findById(String(table), id),
+      where: (table: string, field: string, op: string, val: unknown) =>
+        db.where(String(table), String(field), String(op), val),
+      query: (table: string, opts?: QueryOptions) => db.query(String(table), opts),
+      update: (table: string, id: unknown, patch: Record<string, unknown>) =>
+        db.update(String(table), id, patch),
+      updateWhere: (table: string, filter: unknown, patch: Record<string, unknown>) =>
+        db.updateWhere(String(table), filter, patch),
+      upsert: (table: string, query: unknown, record: unknown) =>
+        db.upsert(String(table), query, record),
+      delete: (table: string, id: unknown) => db.delete(String(table), id),
+      remove: (table: string, id: unknown) => db.delete(String(table), id),
+      deleteWhere: (table: string, filter: unknown) => db.deleteWhere(String(table), filter),
+      clear: (table: string) => db.clear(String(table)),
+      truncate: (table: string) => db.clear(String(table)),
+      count: (table: string, filter?: unknown) => db.count(String(table), filter),
+      exists: (table: string, filter?: unknown) => db.exists(String(table), filter),
+      sum: (table: string, field: string, filter?: unknown) =>
+        db.sum(String(table), String(field), filter),
+      avg: (table: string, field: string, filter?: unknown) =>
+        db.avg(String(table), String(field), filter),
+      min: (table: string, field: string, filter?: unknown) =>
+        db.min(String(table), String(field), filter),
+      max: (table: string, field: string, filter?: unknown) =>
+        db.max(String(table), String(field), filter),
+      distinct: (table: string, field: string) => db.distinct(String(table), String(field)),
+      groupBy: (table: string, field: string) => db.groupBy(String(table), String(field)),
+      seed: (table: string, recs: unknown[]) => db.seed(String(table), recs),
+      subscribe: (table: string, callback: unknown) =>
+        db.subscribe(String(table), (ev) => {
+          void this.invokeCallableValue(callback, [ev], 0);
+        }),
+      on: (table: string, callback: unknown) =>
+        db.subscribe(String(table), (ev) => {
+          void this.invokeCallableValue(callback, [ev], 0);
+        }),
+      unsubscribe: (table: string, callback: unknown) =>
+        db.unsubscribe(String(table), callback as (ev: any) => void),
+      off: (table: string, callback: unknown) =>
+        db.unsubscribe(String(table), callback as (ev: any) => void),
+      liveQuery: (table: string, query: unknown, callback: unknown) =>
+        db.liveQuery(String(table), query, (rows) => {
+          void this.invokeCallableValue(callback, [rows], 0);
+        }),
+      transaction: async (action: unknown) => {
+        return db.transaction(async (tx) => {
+          return await this.invokeCallableValue(action, [tx], 0);
+        });
       },
-      delete: (table: string, id: unknown) => {
-        const rows = loadTable(String(table));
-        const next = rows.filter((r) => r.id !== id);
-        saveTable(String(table), next);
-        return rows.length !== next.length;
-      },
-      clear: (table: string) => { saveTable(String(table), []); return true; },
-      count: (table: string) => loadTable(String(table)).length,
+      tables: () => db.tables(),
+      listTables: () => db.tables(),
+      dropTable: (table: string) => db.dropTable(String(table)),
+      schema: (table: string) => db.schema(String(table)),
+      describe: (table: string) => db.schema(String(table)),
+      stats: () => db.stats(),
+      export: (table?: string) => db.export(table ? String(table) : undefined),
+      import: (table: string, data: unknown, opts?: { mode?: 'replace' | 'append' }) =>
+        db.import(String(table), data, opts),
     });
 
     def('server', {

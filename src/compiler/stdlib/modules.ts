@@ -1,15 +1,80 @@
 export const MODULES_STDLIB_SOURCE = `
   const BLOCKED_MOD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-  const MAX_DB_TABLES = 32;
-  const MAX_DB_ROWS = 1000;
+  const MAX_DB_TABLES = 128;
+  const MAX_DB_ROWS = 10000;
   const MAX_ROUTES = 64;
   const MAX_VISUALS = 50;
-  const memoryDb = new Map();
+  const DB_STORAGE_PREFIX = "powerscript_db_v1:";
+  const DB_TABLES_META_KEY = DB_STORAGE_PREFIX + "__tables__";
+  const DB_BROADCAST_CHANNEL = "powerscript_db_realtime_v1";
+
+  // Persistent storage detection (browser localStorage with memory fallback)
+  const memoryDbStore = new Map();
+  const getRawDbStorage = () => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        return window.localStorage;
+      }
+      if (typeof localStorage !== "undefined" && localStorage !== null) {
+        return localStorage;
+      }
+    } catch (e) {
+      // Storage restricted
+    }
+    return {
+      getItem: (k) => memoryDbStore.get(k) ?? null,
+      setItem: (k, v) => memoryDbStore.set(k, String(v)),
+      removeItem: (k) => memoryDbStore.delete(k),
+      key: (i) => Array.from(memoryDbStore.keys())[i] ?? null,
+      get length() { return memoryDbStore.size; },
+    };
+  };
+
+  const rawStorage = getRawDbStorage();
+
+  // Real-time Event Dispatcher & BroadcastChannel
+  const dbListeners = new Map();
+  let dbChannel = null;
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      dbChannel = new BroadcastChannel(DB_BROADCAST_CHANNEL);
+      dbChannel.onmessage = (msgEvent) => {
+        const data = msgEvent.data;
+        if (data && typeof data === "object" && data.event) {
+          dispatchDbEvent(data.event, false);
+        }
+      };
+    }
+  } catch (e) {
+    dbChannel = null;
+  }
+
+  const dispatchDbEvent = (event, broadcast = true) => {
+    const tableListeners = dbListeners.get(event.table);
+    if (tableListeners) {
+      for (const fn of Array.from(tableListeners)) {
+        try { fn(event); } catch (err) { console.error("[RealTimeDb]", err); }
+      }
+    }
+    const wildcardListeners = dbListeners.get("*");
+    if (wildcardListeners) {
+      for (const fn of Array.from(wildcardListeners)) {
+        try { fn(event); } catch (err) { console.error("[RealTimeDb]", err); }
+      }
+    }
+    if (broadcast && dbChannel) {
+      try {
+        dbChannel.postMessage({ event });
+      } catch (err) {
+        // channel closed
+      }
+    }
+  };
 
   const assertSafeModKey = (raw) => {
-    const key = String(raw ?? "");
-    if (!key || BLOCKED_MOD_KEYS.has(key) || key.length > 128) {
-      throw new Error(\`SecurityError: Unsafe identifier '\${key}' is blocked in sandbox\`);
+    const key = String(raw ?? "").trim();
+    if (!key || BLOCKED_MOD_KEYS.has(key) || key.length > 96 || !/^[a-zA-Z0-9_\\-.:]+$/.test(key)) {
+      throw new Error(\`SecurityError: Unsafe identifier '\${key}' is blocked in database\`);
     }
     return key;
   };
@@ -19,73 +84,625 @@ export const MODULES_STDLIB_SOURCE = `
     const out = {};
     for (const [k, v] of Object.entries(rec)) {
       if (BLOCKED_MOD_KEYS.has(k)) continue;
-      out[k] = v;
+      if (v !== undefined) out[k] = v;
     }
     return out;
   };
 
+  const getKnownTablesSet = () => {
+    try {
+      const raw = rawStorage.getItem(DB_TABLES_META_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.map(String));
+      }
+    } catch (e) {}
+    return new Set();
+  };
+
+  const saveKnownTablesSet = (set) => {
+    try {
+      rawStorage.setItem(DB_TABLES_META_KEY, JSON.stringify(Array.from(set)));
+    } catch (e) {}
+  };
+
+  const registerTableMeta = (table) => {
+    const set = getKnownTablesSet();
+    if (!set.has(table)) {
+      if (set.size >= MAX_DB_TABLES) {
+        throw new Error(\`SecurityError: Maximum database table limit (\${MAX_DB_TABLES}) reached\`);
+      }
+      set.add(table);
+      saveKnownTablesSet(set);
+    }
+  };
+
+  const unregisterTableMeta = (table) => {
+    const set = getKnownTablesSet();
+    if (set.delete(table)) {
+      saveKnownTablesSet(set);
+    }
+  };
+
   const loadDbTable = (table) => {
     const key = assertSafeModKey(table);
-    if (memoryDb.has(key)) return memoryDb.get(key);
-    if (memoryDb.size >= MAX_DB_TABLES) {
-      throw new Error(\`SecurityError: DB table limit (\${MAX_DB_TABLES}) exceeded\`);
-    }
-    const empty = [];
-    memoryDb.set(key, empty);
-    return empty;
+    try {
+      const raw = rawStorage.getItem(DB_STORAGE_PREFIX + "table:" + key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (e) {}
+    return [];
   };
 
   const persistDbTable = (table, rows) => {
     const key = assertSafeModKey(table);
-    memoryDb.set(key, rows);
+    registerTableMeta(key);
+    const serialized = JSON.stringify(rows);
+    rawStorage.setItem(DB_STORAGE_PREFIX + "table:" + key, serialized);
+    try {
+      rawStorage.setItem(
+        DB_STORAGE_PREFIX + "meta:" + key,
+        JSON.stringify({
+          updatedAt: new Date().toISOString(),
+          rowCount: rows.length,
+          sizeBytes: serialized.length,
+        })
+      );
+    } catch (e) {}
+  };
+
+  const matchesFilter = (row, filter) => {
+    if (filter === undefined || filter === null) return true;
+    if (typeof filter === "function") {
+      try { return Boolean(filter(row)); } catch (e) { return false; }
+    }
+    if (typeof filter !== "object" || filter === null) {
+      return row.id === filter;
+    }
+
+    if (Array.isArray(filter.$or)) {
+      return filter.$or.some((sub) => matchesFilter(row, sub));
+    }
+    if (Array.isArray(filter.$and)) {
+      return filter.$and.every((sub) => matchesFilter(row, sub));
+    }
+    if (filter.$not !== undefined) {
+      return !matchesFilter(row, filter.$not);
+    }
+
+    for (const [k, expected] of Object.entries(filter)) {
+      if (BLOCKED_MOD_KEYS.has(k) || k.startsWith("$")) continue;
+      const actual = row[k];
+      if (expected !== null && typeof expected === "object" && !Array.isArray(expected)) {
+        for (const [op, opVal] of Object.entries(expected)) {
+          switch (op) {
+            case "$eq": if (actual !== opVal) return false; break;
+            case "$ne": if (actual === opVal) return false; break;
+            case "$gt": if (!(Number(actual) > Number(opVal))) return false; break;
+            case "$gte": if (!(Number(actual) >= Number(opVal))) return false; break;
+            case "$lt": if (!(Number(actual) < Number(opVal))) return false; break;
+            case "$lte": if (!(Number(actual) <= Number(opVal))) return false; break;
+            case "$in": if (!Array.isArray(opVal) || !opVal.includes(actual)) return false; break;
+            case "$nin": if (Array.isArray(opVal) && opVal.includes(actual)) return false; break;
+            case "$contains": {
+              const actStr = String(actual ?? "").toLowerCase();
+              const expStr = String(opVal ?? "").toLowerCase();
+              if (!actStr.includes(expStr)) return false;
+              break;
+            }
+            case "$startsWith": if (!String(actual ?? "").startsWith(String(opVal ?? ""))) return false; break;
+            case "$endsWith": if (!String(actual ?? "").endsWith(String(opVal ?? ""))) return false; break;
+            case "$regex": {
+              try {
+                if (!new RegExp(String(opVal), "i").test(String(actual ?? ""))) return false;
+              } catch (e) { return false; }
+              break;
+            }
+            case "$exists": {
+              const has = actual !== undefined && actual !== null;
+              if (Boolean(opVal) !== has) return false;
+              break;
+            }
+            default: if (actual !== opVal) return false;
+          }
+        }
+      } else {
+        if (actual !== expected) return false;
+      }
+    }
+    return true;
   };
 
   const dbLib = Object.freeze({
     save: (table, record) => {
-      const rows = loadDbTable(table);
+      const key = assertSafeModKey(table);
+      const rows = [...loadDbTable(key)];
       if (rows.length >= MAX_DB_ROWS) {
-        throw new Error(\`SecurityError: DB table row limit (\${MAX_DB_ROWS}) exceeded\`);
+        throw new Error(\`SecurityError: DB table row limit (\${MAX_DB_ROWS}) exceeded for '\${key}'\`);
       }
       const copy = cloneSafeRecord(record);
+      const nowIso = new Date().toISOString();
       if (copy.id === undefined) {
-        copy.id = rows.length + 1;
+        let maxId = 0;
+        for (const r of rows) {
+          if (typeof r.id === "number" && r.id > maxId) maxId = r.id;
+        }
+        copy.id = maxId + 1;
       }
+      if (copy.created_at === undefined) copy.created_at = nowIso;
+      copy.updated_at = nowIso;
+
       rows.push(copy);
-      persistDbTable(table, rows);
-      return copy;
+      persistDbTable(key, rows);
+
+      dispatchDbEvent({
+        type: "insert",
+        table: key,
+        record: copy,
+        id: copy.id,
+        timestamp: Date.now(),
+      });
+
+      return { ...copy };
     },
     insert: (table, record) => dbLib.save(table, record),
+
+    saveMany: (table, records) => {
+      const key = assertSafeModKey(table);
+      if (!Array.isArray(records)) return [];
+      const rows = [...loadDbTable(key)];
+      if (rows.length + records.length > MAX_DB_ROWS) {
+        throw new Error(\`SecurityError: DB table row limit (\${MAX_DB_ROWS}) exceeded for '\${key}'\`);
+      }
+      let maxId = 0;
+      for (const r of rows) {
+        if (typeof r.id === "number" && r.id > maxId) maxId = r.id;
+      }
+      const nowIso = new Date().toISOString();
+      const saved = [];
+      for (const rec of records) {
+        const copy = cloneSafeRecord(rec);
+        if (copy.id === undefined) copy.id = ++maxId;
+        if (copy.created_at === undefined) copy.created_at = nowIso;
+        copy.updated_at = nowIso;
+        rows.push(copy);
+        saved.push(copy);
+      }
+      persistDbTable(key, rows);
+      dispatchDbEvent({
+        type: "batch",
+        table: key,
+        records: saved,
+        timestamp: Date.now(),
+      });
+      return saved.map((r) => ({ ...r }));
+    },
+    insertMany: (table, records) => dbLib.saveMany(table, records),
+
     all: (table) => loadDbTable(table).map((r) => ({ ...r })),
+
     find: (table, queryOrFn = undefined) => {
       const rows = loadDbTable(table);
-      if (queryOrFn === undefined) return rows.map((r) => ({ ...r }));
-      if (typeof queryOrFn === "function") return rows.filter(queryOrFn).map((r) => ({ ...r }));
-      if (typeof queryOrFn === "object" && queryOrFn !== null) {
-        const entries = Object.entries(queryOrFn).filter(([k]) => !BLOCKED_MOD_KEYS.has(k));
-        return rows.filter((r) => entries.every(([k, v]) => r[k] === v)).map((r) => ({ ...r }));
-      }
-      return rows.filter((r) => r.id === queryOrFn).map((r) => ({ ...r }));
+      if (queryOrFn === undefined || queryOrFn === null) return rows.map((r) => ({ ...r }));
+      return rows.filter((r) => matchesFilter(r, queryOrFn)).map((r) => ({ ...r }));
     },
+
     findOne: (table, queryOrFn) => dbLib.find(table, queryOrFn)[0] ?? null,
-    update: (table, id, patch) => {
+
+    findById: (table, id) => {
       const rows = loadDbTable(table);
+      const found = rows.find((r) => r.id === id);
+      return found ? { ...found } : null;
+    },
+
+    where: (table, field, op, val) => {
+      const cleanField = String(field ?? "").trim();
+      if (BLOCKED_MOD_KEYS.has(cleanField)) return [];
+      let opKey = "$eq";
+      switch (op) {
+        case "==": case "=": opKey = "$eq"; break;
+        case "!=": case "<>": opKey = "$ne"; break;
+        case ">": opKey = "$gt"; break;
+        case ">=": opKey = "$gte"; break;
+        case "<": opKey = "$lt"; break;
+        case "<=": opKey = "$lte"; break;
+        case "in": opKey = "$in"; break;
+        case "contains": case "like": opKey = "$contains"; break;
+        default: opKey = "$eq";
+      }
+      return dbLib.find(table, { [cleanField]: { [opKey]: val } });
+    },
+
+    query: (table, options = {}) => {
+      let results = dbLib.find(table, options.filter);
+      if (options.sort) {
+        const sortConf = [];
+        if (typeof options.sort === "string") {
+          for (const p of options.sort.split(",").map((s) => s.trim())) {
+            if (p.startsWith("-")) sortConf.push({ field: p.slice(1), desc: true });
+            else if (p.endsWith(" desc") || p.endsWith(" DESC")) sortConf.push({ field: p.slice(0, -5).trim(), desc: true });
+            else sortConf.push({ field: p.replace(/\\s+(asc|ASC)$/, ""), desc: false });
+          }
+        } else if (typeof options.sort === "object") {
+          if ("field" in options.sort) {
+            sortConf.push({ field: options.sort.field, desc: options.sort.order === "desc" });
+          } else {
+            for (const [k, dir] of Object.entries(options.sort)) {
+              sortConf.push({ field: k, desc: dir === "desc" || dir === -1 });
+            }
+          }
+        }
+        if (sortConf.length > 0) {
+          results.sort((a, b) => {
+            for (const { field, desc } of sortConf) {
+              const va = a[field], vb = b[field];
+              if (va === vb) continue;
+              if (va === undefined || va === null) return desc ? 1 : -1;
+              if (vb === undefined || vb === null) return desc ? -1 : 1;
+              if (typeof va === "number" && typeof vb === "number") return desc ? vb - va : va - vb;
+              const cmp = String(va).localeCompare(String(vb));
+              if (cmp !== 0) return desc ? -cmp : cmp;
+            }
+            return 0;
+          });
+        }
+      }
+      const offset = typeof options.offset === "number" && options.offset > 0 ? options.offset : 0;
+      if (offset > 0) results = results.slice(offset);
+      if (typeof options.limit === "number" && options.limit >= 0) results = results.slice(0, options.limit);
+      if (Array.isArray(options.select) && options.select.length > 0) {
+        const allowed = new Set(options.select.filter((k) => !BLOCKED_MOD_KEYS.has(k)));
+        results = results.map((row) => {
+          const proj = {};
+          for (const k of allowed) { if (k in row) proj[k] = row[k]; }
+          return proj;
+        });
+      }
+      return results;
+    },
+
+    update: (table, id, patch) => {
+      const key = assertSafeModKey(table);
+      const rows = [...loadDbTable(key)];
       const idx = rows.findIndex((r) => r.id === id);
       if (idx === -1) return null;
-      rows[idx] = { ...rows[idx], ...cloneSafeRecord(patch) };
-      persistDbTable(table, rows);
-      return { ...rows[idx] };
+
+      const oldRecord = { ...rows[idx] };
+      const cleanPatch = cloneSafeRecord(patch);
+      delete cleanPatch.id;
+      delete cleanPatch.created_at;
+      cleanPatch.updated_at = new Date().toISOString();
+
+      const updated = { ...oldRecord, ...cleanPatch };
+      rows[idx] = updated;
+      persistDbTable(key, rows);
+
+      dispatchDbEvent({
+        type: "update",
+        table: key,
+        record: updated,
+        oldRecord,
+        id,
+        timestamp: Date.now(),
+      });
+
+      return { ...updated };
     },
+
+    updateWhere: (table, filter, patch) => {
+      const key = assertSafeModKey(table);
+      const rows = [...loadDbTable(key)];
+      const cleanPatch = cloneSafeRecord(patch);
+      delete cleanPatch.id;
+      delete cleanPatch.created_at;
+      const nowIso = new Date().toISOString();
+      cleanPatch.updated_at = nowIso;
+
+      let count = 0;
+      const updatedList = [];
+      for (let i = 0; i < rows.length; i++) {
+        if (matchesFilter(rows[i], filter)) {
+          rows[i] = { ...rows[i], ...cleanPatch };
+          updatedList.push(rows[i]);
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        persistDbTable(key, rows);
+        dispatchDbEvent({
+          type: "batch",
+          table: key,
+          records: updatedList,
+          timestamp: Date.now(),
+        });
+      }
+      return count;
+    },
+
+    upsert: (table, query, record) => {
+      const existing = dbLib.findOne(table, query);
+      if (existing) {
+        const updated = dbLib.update(table, existing.id, record);
+        return { record: updated ?? existing, upserted: false };
+      }
+      const combined = {
+        ...(typeof query === "object" && query !== null ? query : {}),
+        ...(typeof record === "object" && record !== null ? record : {}),
+      };
+      const saved = dbLib.save(table, combined);
+      return { record: saved, upserted: true };
+    },
+
     delete: (table, id) => {
-      const rows = loadDbTable(table);
+      const key = assertSafeModKey(table);
+      const rows = loadDbTable(key);
+      const target = rows.find((r) => r.id === id);
+      if (!target) return false;
+
       const next = rows.filter((r) => r.id !== id);
-      persistDbTable(table, next);
-      return rows.length !== next.length;
-    },
-    clear: (table) => {
-      persistDbTable(table, []);
+      persistDbTable(key, next);
+
+      dispatchDbEvent({
+        type: "delete",
+        table: key,
+        record: target,
+        id,
+        timestamp: Date.now(),
+      });
+
       return true;
     },
-    count: (table) => loadDbTable(table).length,
+    remove: (table, id) => dbLib.delete(table, id),
+
+    deleteWhere: (table, filter) => {
+      const key = assertSafeModKey(table);
+      const rows = loadDbTable(key);
+      const kept = [];
+      const removed = [];
+      for (const r of rows) {
+        if (matchesFilter(r, filter)) removed.push(r);
+        else kept.push(r);
+      }
+      if (removed.length > 0) {
+        persistDbTable(key, kept);
+        dispatchDbEvent({
+          type: "batch",
+          table: key,
+          records: removed,
+          timestamp: Date.now(),
+        });
+      }
+      return removed.length;
+    },
+
+    clear: (table) => {
+      const key = assertSafeModKey(table);
+      persistDbTable(key, []);
+      dispatchDbEvent({
+        type: "clear",
+        table: key,
+        timestamp: Date.now(),
+      });
+      return true;
+    },
+    truncate: (table) => dbLib.clear(table),
+
+    count: (table, filter = undefined) => dbLib.find(table, filter).length,
+    exists: (table, filter = undefined) => dbLib.find(table, filter).length > 0,
+
+    sum: (table, field, filter = undefined) => {
+      const k = String(field ?? "").trim();
+      if (BLOCKED_MOD_KEYS.has(k)) return 0;
+      return dbLib.find(table, filter).reduce((acc, r) => acc + (Number(r[k]) || 0), 0);
+    },
+    avg: (table, field, filter = undefined) => {
+      const rows = dbLib.find(table, filter);
+      if (rows.length === 0) return 0;
+      return dbLib.sum(table, field, filter) / rows.length;
+    },
+    min: (table, field, filter = undefined) => {
+      const k = String(field ?? "").trim();
+      if (BLOCKED_MOD_KEYS.has(k)) return null;
+      const rows = dbLib.find(table, filter);
+      if (rows.length === 0) return null;
+      let minVal = Infinity;
+      for (const r of rows) {
+        const v = Number(r[k]);
+        if (!Number.isNaN(v) && v < minVal) minVal = v;
+      }
+      return minVal === Infinity ? null : minVal;
+    },
+    max: (table, field, filter = undefined) => {
+      const k = String(field ?? "").trim();
+      if (BLOCKED_MOD_KEYS.has(k)) return null;
+      const rows = dbLib.find(table, filter);
+      if (rows.length === 0) return null;
+      let maxVal = -Infinity;
+      for (const r of rows) {
+        const v = Number(r[k]);
+        if (!Number.isNaN(v) && v > maxVal) maxVal = v;
+      }
+      return maxVal === -Infinity ? null : maxVal;
+    },
+    distinct: (table, field) => {
+      const k = String(field ?? "").trim();
+      if (BLOCKED_MOD_KEYS.has(k)) return [];
+      const rows = loadDbTable(table);
+      const set = new Set();
+      const out = [];
+      for (const r of rows) {
+        const v = r[k];
+        if (v !== undefined && !set.has(v)) {
+          set.add(v);
+          out.push(v);
+        }
+      }
+      return out;
+    },
+    groupBy: (table, field) => {
+      const k = String(field ?? "").trim();
+      if (BLOCKED_MOD_KEYS.has(k)) return {};
+      const rows = loadDbTable(table);
+      const groups = {};
+      for (const r of rows) {
+        const key = String(r[k] ?? "null");
+        if (!groups[key]) groups[key] = [];
+        groups[key].push({ ...r });
+      }
+      return groups;
+    },
+
+    seed: (table, records) => {
+      const rows = loadDbTable(table);
+      if (rows.length > 0) return 0;
+      dbLib.saveMany(table, records);
+      return Array.isArray(records) ? records.length : 0;
+    },
+
+    subscribe: (table, callback) => {
+      const key = table === "*" ? "*" : assertSafeModKey(table);
+      if (!dbListeners.has(key)) dbListeners.set(key, new Set());
+      dbListeners.get(key).add(callback);
+      return () => {
+        const set = dbListeners.get(key);
+        if (set) {
+          set.delete(callback);
+          if (set.size === 0) dbListeners.delete(key);
+        }
+      };
+    },
+    on: (table, callback) => dbLib.subscribe(table, callback),
+
+    unsubscribe: (table, callback) => {
+      const key = table === "*" ? "*" : assertSafeModKey(table);
+      const set = dbListeners.get(key);
+      if (set) {
+        set.delete(callback);
+        if (set.size === 0) dbListeners.delete(key);
+      }
+    },
+    off: (table, callback) => dbLib.unsubscribe(table, callback),
+
+    liveQuery: (table, queryOrFn, callback) => {
+      const key = assertSafeModKey(table);
+      try { callback(dbLib.find(key, queryOrFn)); } catch (e) { callback([]); }
+      return dbLib.subscribe(key, () => {
+        try { callback(dbLib.find(key, queryOrFn)); } catch (e) { callback([]); }
+      });
+    },
+
+    transaction: (action) => {
+      const tables = dbLib.tables();
+      const snapshot = {};
+      for (const t of tables) {
+        snapshot[t] = JSON.stringify(loadDbTable(t));
+      }
+      try {
+        return action(dbLib);
+      } catch (err) {
+        for (const [t, data] of Object.entries(snapshot)) {
+          try {
+            persistDbTable(t, JSON.parse(data));
+          } catch (e) {}
+        }
+        throw err;
+      }
+    },
+
+    tables: () => Array.from(getKnownTablesSet()).sort(),
+    listTables: () => dbLib.tables(),
+
+    dropTable: (table) => {
+      const key = assertSafeModKey(table);
+      rawStorage.removeItem(DB_STORAGE_PREFIX + "table:" + key);
+      rawStorage.removeItem(DB_STORAGE_PREFIX + "meta:" + key);
+      unregisterTableMeta(key);
+      dispatchDbEvent({
+        type: "clear",
+        table: key,
+        timestamp: Date.now(),
+      });
+      return true;
+    },
+
+    schema: (table) => {
+      const key = assertSafeModKey(table);
+      const rows = loadDbTable(key);
+      const fields = new Set();
+      for (const r of rows) {
+        for (const k of Object.keys(r)) {
+          if (!BLOCKED_MOD_KEYS.has(k)) fields.add(k);
+        }
+      }
+      let updatedAt = null;
+      let sizeBytes = 0;
+      try {
+        const raw = rawStorage.getItem(DB_STORAGE_PREFIX + "meta:" + key);
+        if (raw) {
+          const m = JSON.parse(raw);
+          updatedAt = m.updatedAt ?? null;
+          sizeBytes = Number(m.sizeBytes ?? 0);
+        }
+      } catch (e) {}
+      return {
+        table: key,
+        rowCount: rows.length,
+        fields: Array.from(fields),
+        updatedAt,
+        sizeBytes,
+      };
+    },
+    describe: (table) => dbLib.schema(table),
+
+    stats: () => {
+      const tableNames = dbLib.tables();
+      let totalRows = 0;
+      let totalBytes = 0;
+      const list = tableNames.map((name) => {
+        const s = dbLib.schema(name);
+        totalRows += s.rowCount;
+        totalBytes += s.sizeBytes;
+        return {
+          name,
+          count: s.rowCount,
+          sizeBytes: s.sizeBytes,
+          updatedAt: s.updatedAt,
+        };
+      });
+      return {
+        totalTables: tableNames.length,
+        totalRows,
+        totalBytes,
+        tables: list,
+      };
+    },
+
+    export: (table = undefined) => {
+      if (table) {
+        const key = assertSafeModKey(table);
+        return { [key]: dbLib.all(key) };
+      }
+      const out = {};
+      for (const t of dbLib.tables()) {
+        out[t] = dbLib.all(t);
+      }
+      return out;
+    },
+
+    import: (table, data, options = {}) => {
+      const key = assertSafeModKey(table);
+      const mode = options.mode ?? "replace";
+      if (!Array.isArray(data)) {
+        throw new Error(\`Invalid import data for table '\${key}': expected an array\`);
+      }
+      if (mode === "replace") {
+        dbLib.clear(key);
+      }
+      dbLib.saveMany(key, data);
+      return data.length;
+    },
   });
 
   const registeredRoutes = [];

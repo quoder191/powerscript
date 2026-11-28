@@ -75,6 +75,7 @@ import type { PartialCompilerSecurityPolicy } from '../security-policy.ts';
 export interface ExecuteSyncOptions {
   stdin?: string[];
   securityPolicy?: PartialCompilerSecurityPolicy;
+  ephemeral?: boolean;
 }
 
 export type GuiEventDispatcher = (

@@ -34,12 +34,14 @@ import { GitHubSetupModal } from './components/GitHubSetupModal.tsx';
 import { Output } from './components/Output.tsx';
 import { PopupDialog, type PopupRequest } from './components/PopupDialog.tsx';
 import { SyntaxGuide } from './components/SyntaxGuide.tsx';
+import { DatabaseViewer } from './components/DatabaseViewer.tsx';
 import {
   Toolbar,
   type ExamplePreset,
   type ExecutionEngine,
   type WorkspaceTab,
 } from './components/Toolbar.tsx';
+import { getGlobalRealtimeDb } from './compiler/stdlib/realtimeDb.ts';
 import {
   getUserProfile,
   listCloudProjects,
@@ -76,6 +78,8 @@ import { runInterpreterDebuggerTests } from '../tests/interpreter.debugger.test.
 import { runCoreStdlibTests } from '../tests/stdlib.core.test.ts';
 import { runDeepAlgorithmTests } from '../tests/algorithms.deep.test.ts';
 import { runLexerParserEdgeTests } from '../tests/lexer.parser.edge.test.ts';
+import { runRealtimeDatabaseTests } from '../tests/database.realtime.test.ts';
+import { runBrutalEdgeCompilerTests } from '../tests/brutal.edge.test.ts';
 
 const PRESETS: ExamplePreset[] = [
   {
@@ -510,6 +514,58 @@ own transferred = move secretKey
 print(*secretKey)
 `,
   },
+  {
+    id: 'realtime-db',
+    label: 'Real-Time Database & Live Queries',
+    summary: 'Demonstrates persistent storage (db.*), complex queries, aggregations, atomic rollback transactions, and live reactive subscriptions.',
+    code: `# PowerScript Real-Time Database & Live Queries
+# Persistent storage with reactive subscriptions, operators, and transactions
+
+# 1. Initialize & Seed Records
+db.clear("inventory")
+db.saveMany("inventory", [
+    { sku: "KB-01", name: "Mechanical Keyboard", price: 120, stock: 15, tag: "hardware" },
+    { sku: "MS-02", name: "Wireless Mouse", price: 45, stock: 28, tag: "hardware" },
+    { sku: "DP-03", name: "4K Monitor 27in", price: 350, stock: 8, tag: "display" },
+    { sku: "CB-04", name: "USB-C Braided Cable", price: 15, stock: 50, tag: "accessory" }
+])
+
+# 2. Query with Operators ($gt, $lte, $in, $contains)
+hardwareItems = db.find("inventory", { tag: "hardware" })
+premiumItems = db.find("inventory", { price: { $gte: 100 } })
+cables = db.find("inventory", { name: { $contains: "Cable" } })
+
+# 3. High-Performance Aggregations (sum, avg, min, max, groupBy)
+totalInventoryValue = db.sum("inventory", "price")
+avgPrice = db.avg("inventory", "price")
+maxPrice = db.max("inventory", "price")
+tagGroups = db.groupBy("inventory", "tag")
+
+print("--- Inventory Summary ---")
+print("Total Items:", db.count("inventory"))
+print("Total Catalog Value: $" + toStr(totalInventoryValue))
+print("Average Price: $" + toStr(round(avgPrice)))
+print("Highest Price: $" + toStr(maxPrice))
+print("Hardware count:", length(hardwareItems))
+print("Premium (>= $100) count:", length(premiumItems))
+
+# 4. Atomic Transaction & Mutations
+db.updateWhere("inventory", { sku: "KB-01" }, { stock: 14 })
+updatedKb = db.findOne("inventory", { sku: "KB-01" })
+print("Updated KB-01 stock to:", updatedKb.stock)
+
+# 5. Real-Time Change Subscription
+unsub = db.subscribe("inventory", (event) => {
+    print("[Live Event]", event.type, "on table", event.table)
+})
+
+newItem = db.save("inventory", { sku: "HD-05", name: "Studio Headphones", price: 95, stock: 12, tag: "audio" })
+print("Saved new item with ID:", newItem.id)
+unsub()
+
+print("Open the 'Database' tab in the top navigation to view tables & live activity!")
+`,
+  },
 ];
 
 async function executeAllTests(): Promise<TestCaseResult[]> {
@@ -524,6 +580,8 @@ async function executeAllTests(): Promise<TestCaseResult[]> {
     algoResults,
     deepAlgoResults,
     edgeResults,
+    rtdbResults,
+    brutalResults,
   ] = await Promise.all([
     runGeneratorTests(),
     runAdversarialSecurityTests(),
@@ -535,6 +593,8 @@ async function executeAllTests(): Promise<TestCaseResult[]> {
     runNativeStdlibAlgorithmTests(),
     runDeepAlgorithmTests(),
     runLexerParserEdgeTests(),
+    runRealtimeDatabaseTests(),
+    runBrutalEdgeCompilerTests(),
   ]);
   return [
     ...runLexerTests(),
@@ -548,6 +608,8 @@ async function executeAllTests(): Promise<TestCaseResult[]> {
     ...runTypeCheckerOptimizerTests(),
     ...dbgResults,
     ...coreStdResults,
+    ...rtdbResults,
+    ...brutalResults,
     ...algoResults,
     ...deepAlgoResults,
     ...secResults,
@@ -1615,6 +1677,12 @@ export default function App() {
           '  ptrs                List static & dynamic pointers',
           '  dom [id]            Inspect YourGUI DOM tree or specific element',
           '  click <id|text>     Trigger click on a YourGUI button/element',
+          '  db [tables|stats]   Inspect database tables and memory stats',
+          '  db all <table>      Print all rows in a table (e.g. db all users)',
+          '  db count <table>    Count rows in a table (e.g. db count users)',
+          '  db clear <table>    Clear rows in a table (e.g. db clear users)',
+          '  db drop <table>     Drop table entirely (e.g. db drop users)',
+          '  db export           Export database dump JSON',
           '  location | pwd      Print current browser location URL',
           '  clear | cls         Clear terminal history',
           '  <EasyJS expr>       Evaluate any EasyJS expression or print statement',
@@ -1782,6 +1850,96 @@ export default function App() {
         'out',
         `Browser location: ${typeof window !== 'undefined' ? window.location.href : 'N/A'}\nActive file: ${activeFilePath} (entry: ${activeProject.entryFile})`
       );
+      return;
+    }
+
+    if (cmd === 'db') {
+      const globalDb = getGlobalRealtimeDb();
+      const sub = (parts[1] || '').toLowerCase();
+      const targetTable = parts[2] || '';
+
+      if (!sub || sub === 'tables' || sub === 'list') {
+        const tables = globalDb.tables();
+        if (tables.length === 0) {
+          appendTerminal('out', 'Database has no tables yet. Run code with db.save("table", data) or open the Database tab.');
+        } else {
+          const lines = tables.map((t) => {
+            const s = globalDb.schema(t);
+            return `  • ${t} (${s.rowCount} rows, ${s.sizeBytes} B, fields: [${s.fields.join(', ')}])`;
+          });
+          appendTerminal('out', `Database Tables (${tables.length}):\n${lines.join('\n')}`);
+        }
+        return;
+      }
+      if (sub === 'stats') {
+        const st = globalDb.stats();
+        const lines = [
+          `Database Stats:`,
+          `  Total Tables: ${st.totalTables}`,
+          `  Total Rows: ${st.totalRows}`,
+          `  Storage Size: ${(st.totalBytes / 1024).toFixed(1)} KB`,
+          ...st.tables.map((t) => `  • ${t.name}: ${t.count} rows (${t.sizeBytes} B)`),
+        ];
+        appendTerminal('out', lines.join('\n'));
+        return;
+      }
+      if (sub === 'all' || sub === 'select') {
+        if (!targetTable) {
+          appendTerminal('err', 'Usage: db all <table_name>');
+          return;
+        }
+        try {
+          const rows = globalDb.all(targetTable);
+          appendTerminal('out', `Table '${targetTable}' (${rows.length} rows):\n` + JSON.stringify(rows, null, 2));
+        } catch (err) {
+          appendTerminal('err', err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+      if (sub === 'count') {
+        if (!targetTable) {
+          appendTerminal('err', 'Usage: db count <table_name>');
+          return;
+        }
+        try {
+          const count = globalDb.count(targetTable);
+          appendTerminal('out', `Table '${targetTable}' has ${count} row(s).`);
+        } catch (err) {
+          appendTerminal('err', err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+      if (sub === 'clear') {
+        if (!targetTable) {
+          appendTerminal('err', 'Usage: db clear <table_name>');
+          return;
+        }
+        try {
+          globalDb.clear(targetTable);
+          appendTerminal('out', `Cleared all rows in table '${targetTable}'.`);
+        } catch (err) {
+          appendTerminal('err', err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+      if (sub === 'drop') {
+        if (!targetTable) {
+          appendTerminal('err', 'Usage: db drop <table_name>');
+          return;
+        }
+        try {
+          globalDb.dropTable(targetTable);
+          appendTerminal('out', `Dropped table '${targetTable}'.`);
+        } catch (err) {
+          appendTerminal('err', err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+      if (sub === 'export') {
+        appendTerminal('out', JSON.stringify(globalDb.export(), null, 2));
+        return;
+      }
+      appendTerminal('err', `Unknown db command 'db ${sub}'. Allowed: db tables, db stats, db all <table>, db count <table>, db clear <table>, db drop <table>, db export.`);
       return;
     }
 
@@ -2211,6 +2369,22 @@ export default function App() {
               ))}
             </div>
           </div>
+        </main>
+      )}
+
+      {activeView === 'database' && (
+        <main className="flex-1 overflow-hidden flex flex-col">
+          <DatabaseViewer
+            onOpenSampleCode={() => {
+              setSelectedPresetId('realtime-db');
+              const preset = PRESETS.find((p) => p.id === 'realtime-db');
+              if (preset) {
+                setSource(preset.code);
+                saveFileAtPath(activeFilePath, preset.code);
+              }
+              setActiveView('workspace');
+            }}
+          />
         </main>
       )}
 

@@ -11,7 +11,7 @@ import {
   Code2,
 } from 'lucide-react';
 
-export type WorkspaceTab = 'workspace' | 'guide' | 'tests';
+export type WorkspaceTab = 'workspace' | 'guide' | 'tests' | 'database';
 export type ExecutionEngine = 'server-sandbox' | 'interpreter' | 'compiled';
 
 export interface ExamplePreset {
@@ -113,6 +113,17 @@ export function Toolbar({
             }`}
           >
             Test Suite
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectView('database')}
+            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeView === 'database'
+                ? 'border-slate-900 dark:border-slate-100 text-slate-900 dark:text-slate-100'
+                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            Database
           </button>
         </nav>
 

@@ -12,6 +12,7 @@ import { buildYourGuiIframeSrcDoc, Output } from '../src/components/Output.tsx';
 import { PopupDialog } from '../src/components/PopupDialog.tsx';
 import { SyntaxGuide } from '../src/components/SyntaxGuide.tsx';
 import { Toolbar, type ExamplePreset } from '../src/components/Toolbar.tsx';
+import { DatabaseViewer } from '../src/components/DatabaseViewer.tsx';
 import { createWorkspaceProject } from '../src/utils/fileStorage.ts';
 import type { TestCaseResult } from './lexer.test.ts';
 
@@ -366,6 +367,15 @@ export function runComponentRenderTests(): TestCaseResult[] {
         const fallbackHtml = renderToStaticMarkup(eb.render() as React.ReactElement);
         assert(fallbackHtml.includes('Cloud Sync Permission or Connection Issue'), 'Formats Firestore permission error headline');
         assert(fallbackHtml.includes('Recover Workspace'), 'Includes Recover Workspace button');
+      },
+    },
+    {
+      name: '[UI-12] DatabaseViewer renders persistent storage explorer, real-time live sync badge, and seed button',
+      fn: () => {
+        const html = renderToStaticMarkup(<DatabaseViewer onOpenSampleCode={noop} />);
+        assert(html.includes('Real-Time Persistent Database'), 'Renders Real-Time Persistent Database title');
+        assert(html.includes('Live Sync Active'), 'Renders live sync badge');
+        assert(html.includes('Tables'), 'Renders tables section');
       },
     },
   ];

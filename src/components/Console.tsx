@@ -434,7 +434,7 @@ export function Console({
                 value={terminalInput}
                 onChange={(e) => setTerminalInput(e.target.value)}
                 onKeyDown={handleTerminalKeyDown}
-                placeholder="Type task command (help, run, save app.ejs, open app.ejs, ls, dom, click <id>, vars, ptrs, code, clear) or EasyJS snippet..."
+                placeholder="Type task command (help, run, db, save, open, ls, dom, vars, ptrs, clear) or PowerScript expression..."
                 className="flex-1 min-w-0 bg-transparent text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
               />
               <button
