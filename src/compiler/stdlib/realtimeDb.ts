@@ -2,8 +2,8 @@
  * PowerScript Real-Time Persistent Database Engine
  *
  * Implements real-time reactive subscriptions, live queries, query operators,
- * transactions, aggregations, schema metadata, and true persistence in
- * browser localStorage or filesystem-backed storage.
+ * secondary & primary indexes, ACID-style transactions with savepoints & async mutex
+ * isolation, strict storage error propagation, and true persistence adapters.
  */
 
 export interface RealTimeDbEvent {
@@ -40,6 +40,7 @@ export interface TableSchemaInfo {
   fields: string[];
   updatedAt: string | null;
   sizeBytes: number;
+  indexes?: string[];
 }
 
 export interface DatabaseStats {
@@ -49,104 +50,363 @@ export interface DatabaseStats {
   tables: Array<{ name: string; count: number; sizeBytes: number; updatedAt: string | null }>;
 }
 
+// ---------------------------------------------------------------------------
+// Typed Database Errors (explicit propagation, never silently swallowed)
+// ---------------------------------------------------------------------------
+
+export class DatabaseError extends Error {
+  readonly code: string;
+  readonly cause?: unknown;
+
+  constructor(code: string, message: string, cause?: unknown) {
+    super(`${code}: ${message}`);
+    this.name = 'DatabaseError';
+    this.code = code;
+    this.cause = cause;
+  }
+}
+
+export class DatabaseStorageError extends DatabaseError {
+  constructor(message: string, code = 'STORAGE_ERROR', cause?: unknown) {
+    super(code, message, cause);
+    this.name = 'DatabaseStorageError';
+  }
+}
+
+export class DatabaseQuotaError extends DatabaseStorageError {
+  constructor(message: string, cause?: unknown) {
+    super(message, 'QUOTA_EXCEEDED', cause);
+    this.name = 'DatabaseQuotaError';
+  }
+}
+
+export class DatabaseCorruptionError extends DatabaseError {
+  readonly key?: string;
+  readonly backupPath?: string;
+
+  constructor(message: string, options?: { key?: string; backupPath?: string; cause?: unknown }) {
+    super('CORRUPTED_DATA', message, options?.cause);
+    this.name = 'DatabaseCorruptionError';
+    this.key = options?.key;
+    this.backupPath = options?.backupPath;
+  }
+}
+
+export class DatabaseValidationError extends DatabaseError {
+  constructor(message: string, code = 'VALIDATION_ERROR', cause?: unknown) {
+    super(code, message, cause);
+    this.name = 'DatabaseValidationError';
+  }
+}
+
+export class DatabaseSecurityError extends DatabaseError {
+  constructor(message: string, code = 'SecurityError', cause?: unknown) {
+    super(code, message, cause);
+    this.name = 'DatabaseSecurityError';
+  }
+}
+
+export class DatabaseTransactionError extends DatabaseError {
+  constructor(message: string, code = 'TRANSACTION_ERROR', cause?: unknown) {
+    super(code, message, cause);
+    this.name = 'DatabaseTransactionError';
+  }
+}
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (err instanceof DatabaseQuotaError) return true;
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED') return true;
+  if (e.code === 22 || e.code === 1014 || e.code === 'ENOSPC' || e.code === 'EDQUOT' || e.code === 'QUOTA_EXCEEDED') {
+    return true;
+  }
+  if (typeof e.message === 'string' && /quota|space left on device|disk full/i.test(e.message)) {
+    return true;
+  }
+  return false;
+}
+
 const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const STORAGE_PREFIX = 'powerscript_db_v1:';
-const META_TABLES_KEY = `${STORAGE_PREFIX}__tables__`;
 const BROADCAST_CHANNEL_NAME = 'powerscript_db_realtime_v1';
 const MAX_TABLES = 128;
 const MAX_ROWS_PER_TABLE = 10_000;
 
 export class MemoryStorage implements DatabaseStorage {
   private readonly store = new Map<string, string>();
+  private readonly maxBytes: number | null;
+
+  constructor(options?: { maxBytes?: number }) {
+    this.maxBytes =
+      typeof options?.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+        ? options.maxBytes
+        : null;
+  }
 
   getItem(key: string): string | null {
+    if (typeof key !== 'string' || !key || key.includes('\0')) {
+      throw new DatabaseValidationError('Storage key must be a non-empty string without null bytes.');
+    }
     return this.store.get(key) ?? null;
   }
+
   setItem(key: string, value: string): void {
-    this.store.set(key, String(value));
+    if (typeof key !== 'string' || !key || key.includes('\0')) {
+      throw new DatabaseValidationError('Storage key must be a non-empty string without null bytes.');
+    }
+    const strVal = String(value);
+    if (this.maxBytes !== null) {
+      let total = strVal.length;
+      for (const [k, v] of this.store.entries()) {
+        if (k !== key) total += v.length;
+      }
+      if (total > this.maxBytes) {
+        throw new DatabaseQuotaError(
+          `MemoryStorage quota exceeded (${total} > ${this.maxBytes} bytes) while writing key '${key}'.`
+        );
+      }
+    }
+    this.store.set(key, strVal);
   }
+
   removeItem(key: string): void {
+    if (typeof key !== 'string' || !key || key.includes('\0')) {
+      throw new DatabaseValidationError('Storage key must be a non-empty string without null bytes.');
+    }
     this.store.delete(key);
   }
+
   keys(): string[] {
     return Array.from(this.store.keys());
   }
 }
 
 export class LocalStorageAdapter implements DatabaseStorage {
-  getItem(key: string): string | null {
+  private getBackend(): Storage {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
-        return window.localStorage.getItem(key);
+        return window.localStorage;
       }
-    } catch {
-      // Fallback if blocked
+      if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+        const ls = (globalThis as { localStorage?: Storage }).localStorage;
+        if (ls) return ls;
+      }
+    } catch (err) {
+      throw new DatabaseStorageError(
+        'Browser localStorage is blocked or inaccessible due to storage permissions.',
+        'STORAGE_UNAVAILABLE',
+        err
+      );
     }
-    return null;
+    throw new DatabaseStorageError(
+      'Browser localStorage is unavailable in the current runtime environment.',
+      'STORAGE_UNAVAILABLE'
+    );
+  }
+
+  getItem(key: string): string | null {
+    if (typeof key !== 'string' || !key || key.includes('\0')) {
+      throw new DatabaseValidationError('Storage key must be a non-empty string without null bytes.');
+    }
+    const storage = this.getBackend();
+    try {
+      return storage.getItem(key);
+    } catch (err) {
+      throw new DatabaseStorageError(
+        `Failed to read key '${key}' from localStorage: ${err instanceof Error ? err.message : String(err)}`,
+        'STORAGE_READ_FAILED',
+        err
+      );
+    }
   }
 
   setItem(key: string, value: string): void {
+    if (typeof key !== 'string' || !key || key.includes('\0')) {
+      throw new DatabaseValidationError('Storage key must be a non-empty string without null bytes.');
+    }
+    const storage = this.getBackend();
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem(key, value);
+      storage.setItem(key, String(value));
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        throw new DatabaseQuotaError(
+          `Browser localStorage quota exceeded while writing key '${key}'.`,
+          err
+        );
       }
-    } catch {
-      // Fallback
+      throw new DatabaseStorageError(
+        `Failed to write key '${key}' to localStorage: ${err instanceof Error ? err.message : String(err)}`,
+        'STORAGE_WRITE_FAILED',
+        err
+      );
     }
   }
 
   removeItem(key: string): void {
+    if (typeof key !== 'string' || !key || key.includes('\0')) {
+      throw new DatabaseValidationError('Storage key must be a non-empty string without null bytes.');
+    }
+    const storage = this.getBackend();
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.removeItem(key);
-      }
-    } catch {
-      // Fallback
+      storage.removeItem(key);
+    } catch (err) {
+      throw new DatabaseStorageError(
+        `Failed to remove key '${key}' from localStorage: ${err instanceof Error ? err.message : String(err)}`,
+        'STORAGE_DELETE_FAILED',
+        err
+      );
     }
   }
 
   keys(): string[] {
+    const storage = this.getBackend();
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        return Object.keys(window.localStorage);
+      if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+        const result: string[] = [];
+        for (let i = 0; i < storage.length; i++) {
+          const k = storage.key(i);
+          if (k !== null) result.push(k);
+        }
+        return result;
       }
-    } catch {
-      // Fallback
+      return Object.keys(storage);
+    } catch (err) {
+      throw new DatabaseStorageError(
+        `Failed to enumerate localStorage keys: ${err instanceof Error ? err.message : String(err)}`,
+        'STORAGE_READ_FAILED',
+        err
+      );
     }
-    return [];
   }
 }
 
 function resolveDefaultStorage(): DatabaseStorage {
-  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
-    try {
-      window.localStorage.setItem('__test_probe__', '1');
-      window.localStorage.removeItem('__test_probe__');
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined' && window.localStorage !== null) {
       return new LocalStorageAdapter();
-    } catch {
-      // Storage restricted, fallback to in-memory
     }
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      const ls = (globalThis as { localStorage?: Storage }).localStorage;
+      if (ls) {
+        return new LocalStorageAdapter();
+      }
+    }
+  } catch {
+    return new LocalStorageAdapter();
   }
   return new MemoryStorage();
 }
 
 export function sanitizeTableKey(rawName: unknown): string {
   const s = String(rawName ?? '').trim();
-  if (!s || BLOCKED_KEYS.has(s) || s.length > 96 || !/^[a-zA-Z0-9_\-.:]+$/.test(s)) {
-    throw new Error(`SecurityError: Invalid or dangerous database table name '${s}'`);
+  if (
+    !s ||
+    BLOCKED_KEYS.has(s) ||
+    s.length > 96 ||
+    s.includes('..') ||
+    s.includes('/') ||
+    s.includes('\\') ||
+    s.includes('\0') ||
+    s.startsWith('.') ||
+    s.endsWith('.') ||
+    !/^[a-zA-Z0-9_\-.:]+$/.test(s)
+  ) {
+    throw new DatabaseSecurityError(`Invalid or dangerous database table name '${s}'`);
   }
   return s;
 }
 
+function assertSerializableValue(val: unknown, seen = new WeakSet<object>(), path = 'root'): void {
+  if (val === null || val === undefined) return;
+  const t = typeof val;
+  if (t === 'string' || t === 'number' || t === 'boolean') return;
+  if (t === 'function' || t === 'symbol' || t === 'bigint') {
+    throw new DatabaseValidationError(
+      `Cannot serialize non-JSON ${t} value at '${path}'.`,
+      'SERIALIZATION_ERROR'
+    );
+  }
+  if (t === 'object') {
+    const obj = val as object;
+    if (seen.has(obj)) {
+      throw new DatabaseValidationError(
+        `Circular reference detected at '${path}' during database serialization.`,
+        'SERIALIZATION_ERROR'
+      );
+    }
+    seen.add(obj);
+    try {
+      if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length; i++) {
+          assertSerializableValue(obj[i], seen, `${path}[${i}]`);
+        }
+      } else if (obj instanceof Date) {
+        if (Number.isNaN(obj.getTime())) {
+          throw new DatabaseValidationError(
+            `Invalid Date value at '${path}' cannot be serialized safely.`,
+            'SERIALIZATION_ERROR'
+          );
+        }
+      } else {
+        for (const [k, v] of Object.entries(obj)) {
+          if (BLOCKED_KEYS.has(k)) {
+            throw new DatabaseSecurityError(`Blocked prototype key '${k}' inside record at '${path}'.`);
+          }
+          assertSerializableValue(v, seen, `${path}.${k}`);
+        }
+      }
+    } finally {
+      seen.delete(obj);
+    }
+  }
+}
+
+export function serializeJsonSafe(value: unknown, label: string): string {
+  assertSerializableValue(value, new WeakSet<object>(), label);
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json !== 'string') {
+      throw new DatabaseValidationError(
+        `Failed to serialize '${label}' to valid JSON string.`,
+        'SERIALIZATION_ERROR'
+      );
+    }
+    return json;
+  } catch (err) {
+    if (err instanceof DatabaseError) throw err;
+    throw new DatabaseValidationError(
+      `Serialization failure for '${label}': ${err instanceof Error ? err.message : String(err)}`,
+      'SERIALIZATION_ERROR',
+      err
+    );
+  }
+}
+
+function deepCloneJsonSafe<T>(value: T): T {
+  const serialized = serializeJsonSafe(value, 'clone');
+  return JSON.parse(serialized) as T;
+}
+
 export function cloneCleanRecord(rec: unknown): Record<string, unknown> {
-  if (typeof rec !== 'object' || rec === null) {
+  if (typeof rec === 'function' || typeof rec === 'symbol' || typeof rec === 'bigint') {
+    throw new DatabaseValidationError(
+      `Invalid database record type '${typeof rec}'. Expected an object or JSON primitive.`,
+      'SERIALIZATION_ERROR'
+    );
+  }
+  if (typeof rec !== 'object' || rec === null || Array.isArray(rec)) {
+    assertSerializableValue(rec, new WeakSet<object>(), 'value');
     return { value: rec };
   }
+  assertSerializableValue(rec, new WeakSet<object>(), 'record');
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    if (BLOCKED_KEYS.has(k)) continue;
+    if (BLOCKED_KEYS.has(k)) {
+      throw new DatabaseSecurityError(`Blocked prototype key '${k}' in database record.`);
+    }
     if (v !== undefined) {
-      out[k] = v;
+      out[k] = deepCloneJsonSafe(v);
     }
   }
   return out;
@@ -167,7 +427,6 @@ export function evaluateFilter(row: Record<string, unknown>, filter: unknown): b
 
   const queryObj = filter as Record<string, unknown>;
 
-  // Logical operators
   if (Array.isArray(queryObj.$or)) {
     return queryObj.$or.some((subQuery) => evaluateFilter(row, subQuery));
   }
@@ -250,17 +509,100 @@ export function evaluateFilter(row: Record<string, unknown>, filter: unknown): b
   return true;
 }
 
-export class RealTimeDatabase {
+// ---------------------------------------------------------------------------
+// Internal Transaction Frame & Public Transaction Handle
+// ---------------------------------------------------------------------------
+
+interface IndexBundle {
+  primaryById: Map<unknown, number>;
+  fields: string[];
+  secondary: Map<string, Map<unknown, Set<number>>>;
+}
+
+interface TransactionFrame {
+  overlay: Map<string, string | null>;
+  tableCache: Map<string, Array<Record<string, unknown>>>;
+  indexCache: Map<string, IndexBundle>;
+  pendingEvents: RealTimeDbEvent[];
+  settled: boolean;
+}
+
+export interface DbTransactionSession {
+  save(table: string, record: unknown): Record<string, unknown>;
+  insert(table: string, record: unknown): Record<string, unknown>;
+  saveMany(table: string, records: unknown[]): Array<Record<string, unknown>>;
+  insertMany(table: string, records: unknown[]): Array<Record<string, unknown>>;
+  all(table: string): Array<Record<string, unknown>>;
+  find(table: string, queryOrFn?: unknown): Array<Record<string, unknown>>;
+  findOne(table: string, queryOrFn: unknown): Record<string, unknown> | null;
+  findById(table: string, id: unknown): Record<string, unknown> | null;
+  where(table: string, field: string, op: string, val: unknown): Array<Record<string, unknown>>;
+  query(table: string, options?: QueryOptions): Array<Record<string, unknown>>;
+  update(table: string, id: unknown, patch: unknown): Record<string, unknown> | null;
+  updateWhere(table: string, filter: unknown, patch: unknown): number;
+  upsert(table: string, query: unknown, record: unknown): { record: Record<string, unknown>; upserted: boolean };
+  delete(table: string, id: unknown): boolean;
+  remove(table: string, id: unknown): boolean;
+  deleteWhere(table: string, filter: unknown): number;
+  clear(table: string): boolean;
+  truncate(table: string): boolean;
+  count(table: string, filter?: unknown): number;
+  exists(table: string, filter?: unknown): boolean;
+  sum(table: string, field: string, filter?: unknown): number;
+  avg(table: string, field: string, filter?: unknown): number;
+  min(table: string, field: string, filter?: unknown): number | null;
+  max(table: string, field: string, filter?: unknown): number | null;
+  distinct(table: string, field: string): unknown[];
+  groupBy(table: string, field: string): Record<string, Array<Record<string, unknown>>>;
+  seed(table: string, records: unknown[]): number;
+  tables(): string[];
+  listTables(): string[];
+  dropTable(table: string): boolean;
+  schema(table: string): TableSchemaInfo;
+  describe(table: string): TableSchemaInfo;
+  stats(): DatabaseStats;
+  export(table?: string): Record<string, unknown>;
+  import(table: string, data: unknown, options?: { mode?: 'replace' | 'append' }): number;
+  createIndex(table: string, field: string): string[];
+  dropIndex(table: string, field: string): boolean;
+  indexes(table: string): string[];
+  transaction<T>(action: (tx: DbTransactionSession) => T): T;
+}
+
+function isPromiseLike<T = unknown>(val: unknown): val is PromiseLike<T> {
+  return (
+    val !== null &&
+    (typeof val === 'object' || typeof val === 'function') &&
+    typeof (val as { then?: unknown }).then === 'function'
+  );
+}
+
+export class RealTimeDatabase implements DbTransactionSession {
   private readonly storage: DatabaseStorage;
   private readonly namespace: string;
   private readonly cache = new Map<string, Array<Record<string, unknown>>>();
+  private readonly indexCache = new Map<string, IndexBundle>();
   private readonly listeners = new Map<string, Set<DbSubscription>>();
   private broadcastChannel: BroadcastChannel | null = null;
+  private storageListener: ((e: StorageEvent) => void) | null = null;
   private isDestroyed = false;
+
+  // Transaction synchronization & savepoint state
+  private txMutexLocked = false;
+  private readonly txWaitQueue: Array<() => void> = [];
+  private activeSyncFrame: TransactionFrame | null = null;
 
   constructor(options?: { storage?: DatabaseStorage; namespace?: string }) {
     this.storage = options?.storage ?? resolveDefaultStorage();
-    this.namespace = options?.namespace ? `${options.namespace}:` : STORAGE_PREFIX;
+    if (options?.namespace !== undefined) {
+      const cleanNs = String(options.namespace).trim();
+      if (!cleanNs || cleanNs.includes('\0') || cleanNs.includes('..')) {
+        throw new DatabaseSecurityError(`Invalid database namespace '${cleanNs}'.`);
+      }
+      this.namespace = cleanNs.endsWith(':') ? cleanNs : `${cleanNs}:`;
+    } else {
+      this.namespace = STORAGE_PREFIX;
+    }
     this.initBroadcast();
   }
 
@@ -281,19 +623,24 @@ export class RealTimeDatabase {
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('storage', (e: StorageEvent) => {
-        if (!e.key || !e.key.startsWith(this.namespace)) return;
+      this.storageListener = (e: StorageEvent) => {
+        if (this.isDestroyed || !e.key || !e.key.startsWith(this.namespace)) return;
         const subKey = e.key.slice(this.namespace.length);
         if (subKey.startsWith('table:')) {
           const table = subKey.slice('table:'.length);
           this.cache.delete(table);
-          this.notifyListeners({
-            type: 'batch',
-            table,
-            timestamp: Date.now(),
-          }, false);
+          this.indexCache.delete(table);
+          this.notifyListeners(
+            {
+              type: 'batch',
+              table,
+              timestamp: Date.now(),
+            },
+            false
+          );
         }
-      });
+      };
+      window.addEventListener('storage', this.storageListener);
     }
   }
 
@@ -305,87 +652,283 @@ export class RealTimeDatabase {
     return `${this.namespace}meta:${table}`;
   }
 
-  private getKnownTables(): Set<string> {
+  private indexStorageKey(table: string): string {
+    return `${this.namespace}index:${table}`;
+  }
+
+  private knownTablesStorageKey(): string {
+    return `${this.namespace}__tables__`;
+  }
+
+  private assertNotDestroyed(): void {
+    if (this.isDestroyed) {
+      throw new DatabaseStorageError('Database instance has been destroyed.', 'STORAGE_UNAVAILABLE');
+    }
+  }
+
+  private wrapStorageOp<T>(op: 'read' | 'write' | 'delete', key: string, fn: () => T): T {
     try {
-      const raw = this.storage.getItem(`${this.namespace}__tables__`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return new Set(parsed.map(String));
-        }
+      return fn();
+    } catch (err) {
+      if (err instanceof DatabaseError) {
+        throw err;
       }
-    } catch {
-      // Fallback
-    }
-    return new Set<string>();
-  }
-
-  private setKnownTables(tables: Set<string>): void {
-    try {
-      this.storage.setItem(`${this.namespace}__tables__`, JSON.stringify(Array.from(tables)));
-    } catch {
-      // Quota or storage restriction
-    }
-  }
-
-  private registerTable(table: string): void {
-    const set = this.getKnownTables();
-    if (!set.has(table)) {
-      if (set.size >= MAX_TABLES) {
-        throw new Error(`SecurityError: Maximum database table limit (${MAX_TABLES}) reached.`);
+      if (isQuotaExceededError(err)) {
+        throw new DatabaseQuotaError(
+          `Database storage quota exceeded during ${op} for '${key}': ${err instanceof Error ? err.message : String(err)}`,
+          err
+        );
       }
-      set.add(table);
-      this.setKnownTables(set);
-    }
-  }
-
-  private unregisterTable(table: string): void {
-    const set = this.getKnownTables();
-    if (set.delete(table)) {
-      this.setKnownTables(set);
-    }
-  }
-
-  private loadTableRows(table: string): Array<Record<string, unknown>> {
-    const cleanTable = sanitizeTableKey(table);
-    if (this.cache.has(cleanTable)) {
-      return this.cache.get(cleanTable)!;
-    }
-    try {
-      const raw = this.storage.getItem(this.tableStorageKey(cleanTable));
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          this.cache.set(cleanTable, parsed);
-          return parsed;
-        }
-      }
-    } catch {
-      // Fallback to empty
-    }
-    const empty: Array<Record<string, unknown>> = [];
-    this.cache.set(cleanTable, empty);
-    return empty;
-  }
-
-  private persistTableRows(table: string, rows: Array<Record<string, unknown>>): void {
-    const cleanTable = sanitizeTableKey(table);
-    this.cache.set(cleanTable, rows);
-    this.registerTable(cleanTable);
-    const serialized = JSON.stringify(rows);
-    this.storage.setItem(this.tableStorageKey(cleanTable), serialized);
-    try {
-      this.storage.setItem(
-        this.metaStorageKey(cleanTable),
-        JSON.stringify({
-          updatedAt: new Date().toISOString(),
-          rowCount: rows.length,
-          sizeBytes: serialized.length,
-        })
+      const code =
+        op === 'read'
+          ? 'STORAGE_READ_FAILED'
+          : op === 'write'
+            ? 'STORAGE_WRITE_FAILED'
+            : 'STORAGE_DELETE_FAILED';
+      throw new DatabaseStorageError(
+        `Storage ${op} failed for '${key}': ${err instanceof Error ? err.message : String(err)}`,
+        code,
+        err
       );
-    } catch {
-      // Ignore meta quota error
     }
+  }
+
+  private rawGet(key: string, frame?: TransactionFrame | null): string | null {
+    if (frame && frame.overlay.has(key)) {
+      return frame.overlay.get(key) ?? null;
+    }
+    return this.wrapStorageOp('read', key, () => this.storage.getItem(key));
+  }
+
+  private parseJsonStrictly<T>(raw: string, key: string): T {
+    try {
+      return JSON.parse(raw) as T;
+    } catch (err) {
+      throw new DatabaseCorruptionError(
+        `Corrupted JSON stored at key '${key}': ${err instanceof Error ? err.message : String(err)}`,
+        { key, cause: err }
+      );
+    }
+  }
+
+  private getKnownTables(frame?: TransactionFrame | null): Set<string> {
+    const key = this.knownTablesStorageKey();
+    const raw = this.rawGet(key, frame);
+    if (raw === null || raw === '') {
+      return new Set<string>();
+    }
+    const parsed = this.parseJsonStrictly<unknown>(raw, key);
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+      throw new DatabaseCorruptionError(
+        `Corrupted table registry at '${key}': expected array of table names.`,
+        { key }
+      );
+    }
+    return new Set(parsed);
+  }
+
+  private loadIndexFields(table: string, frame?: TransactionFrame | null): string[] {
+    const key = this.indexStorageKey(table);
+    const raw = this.rawGet(key, frame);
+    if (raw === null || raw === '') return [];
+    const parsed = this.parseJsonStrictly<unknown>(raw, key);
+    if (!Array.isArray(parsed) || !parsed.every((f) => typeof f === 'string' && !BLOCKED_KEYS.has(f))) {
+      throw new DatabaseCorruptionError(
+        `Corrupted index metadata for table '${table}' at '${key}'.`,
+        { key }
+      );
+    }
+    return Array.from(new Set(parsed));
+  }
+
+  private buildIndexBundle(rows: Array<Record<string, unknown>>, fields: string[]): IndexBundle {
+    const primaryById = new Map<unknown, number>();
+    const secondary = new Map<string, Map<unknown, Set<number>>>();
+    for (const f of fields) {
+      secondary.set(f, new Map());
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.id !== undefined) {
+        primaryById.set(row.id, i);
+      }
+      for (const f of fields) {
+        const val = row[f];
+        if (val !== undefined) {
+          const buckets = secondary.get(f)!;
+          let set = buckets.get(val);
+          if (!set) {
+            set = new Set<number>();
+            buckets.set(val, set);
+          }
+          set.add(i);
+        }
+      }
+    }
+    return { primaryById, fields: [...fields], secondary };
+  }
+
+  private getOrBuildIndexBundle(
+    table: string,
+    rows: Array<Record<string, unknown>>,
+    frame?: TransactionFrame | null
+  ): IndexBundle {
+    const cacheTarget = frame ? frame.indexCache : this.indexCache;
+    const existing = cacheTarget.get(table);
+    if (existing) return existing;
+    const fields = this.loadIndexFields(table, frame);
+    const built = this.buildIndexBundle(rows, fields);
+    cacheTarget.set(table, built);
+    return built;
+  }
+
+  private loadTableRows(table: string, frame?: TransactionFrame | null): Array<Record<string, unknown>> {
+    this.assertNotDestroyed();
+    const cleanTable = sanitizeTableKey(table);
+    const tableCache = frame ? frame.tableCache : this.cache;
+    if (tableCache.has(cleanTable)) {
+      return tableCache.get(cleanTable)!;
+    }
+
+    const key = this.tableStorageKey(cleanTable);
+    const raw = this.rawGet(key, frame);
+    if (raw === null || raw === '') {
+      const empty: Array<Record<string, unknown>> = [];
+      tableCache.set(cleanTable, empty);
+      return empty;
+    }
+
+    const parsed = this.parseJsonStrictly<unknown>(raw, key);
+    if (!Array.isArray(parsed)) {
+      throw new DatabaseCorruptionError(
+        `Corrupted data for table '${cleanTable}': expected a JSON array of row objects.`,
+        { key }
+      );
+    }
+
+    const validated: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i];
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        throw new DatabaseCorruptionError(
+          `Corrupted row at index ${i} in table '${cleanTable}': expected a JSON object.`,
+          { key }
+        );
+      }
+      const cleanRow: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(item)) {
+        if (BLOCKED_KEYS.has(k)) {
+          throw new DatabaseCorruptionError(
+            `Forbidden prototype key '${k}' found in stored table '${cleanTable}'.`,
+            { key }
+          );
+        }
+        cleanRow[k] = v;
+      }
+      validated.push(cleanRow);
+    }
+
+    tableCache.set(cleanTable, validated);
+    this.getOrBuildIndexBundle(cleanTable, validated, frame);
+    return validated;
+  }
+
+  private writeAtomicNonTxKeys(updates: Map<string, string | null>): void {
+    const backup = new Map<string, string | null>();
+    for (const key of updates.keys()) {
+      backup.set(key, this.wrapStorageOp('read', key, () => this.storage.getItem(key)));
+    }
+    const writtenKeys: string[] = [];
+    try {
+      for (const [key, val] of updates.entries()) {
+        if (val === null) {
+          this.wrapStorageOp('delete', key, () => this.storage.removeItem(key));
+        } else {
+          this.wrapStorageOp('write', key, () => this.storage.setItem(key, val));
+        }
+        writtenKeys.push(key);
+      }
+    } catch (writeErr) {
+      const rollbackErrors: unknown[] = [];
+      for (let i = writtenKeys.length - 1; i >= 0; i--) {
+        const key = writtenKeys[i];
+        const prev = backup.get(key) ?? null;
+        try {
+          if (prev === null) {
+            this.wrapStorageOp('delete', key, () => this.storage.removeItem(key));
+          } else {
+            this.wrapStorageOp('write', key, () => this.storage.setItem(key, prev));
+          }
+        } catch (rbErr) {
+          rollbackErrors.push(rbErr);
+        }
+      }
+      if (rollbackErrors.length > 0) {
+        throw new DatabaseTransactionError(
+          `Storage write failed AND rollback encountered errors (${rollbackErrors.map((e) => (e instanceof Error ? e.message : String(e))).join('; ')}). Original error: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+          'ROLLBACK_FAILED',
+          writeErr
+        );
+      }
+      throw writeErr;
+    }
+  }
+
+  private persistTableRows(
+    table: string,
+    rows: Array<Record<string, unknown>>,
+    frame?: TransactionFrame | null
+  ): void {
+    this.assertNotDestroyed();
+    const cleanTable = sanitizeTableKey(table);
+    const known = this.getKnownTables(frame);
+    if (!known.has(cleanTable)) {
+      if (known.size >= MAX_TABLES) {
+        throw new DatabaseSecurityError(`Maximum database table limit (${MAX_TABLES}) reached.`);
+      }
+      known.add(cleanTable);
+    }
+
+    const serializedRows = serializeJsonSafe(rows, `table:${cleanTable}`);
+    const existingFields = this.loadIndexFields(cleanTable, frame);
+    const nextIndexBundle = this.buildIndexBundle(rows, existingFields);
+    const serializedMeta = serializeJsonSafe(
+      {
+        updatedAt: new Date().toISOString(),
+        rowCount: rows.length,
+        sizeBytes: serializedRows.length,
+      },
+      `meta:${cleanTable}`
+    );
+    const serializedTables = serializeJsonSafe(Array.from(known), '__tables__');
+
+    const updates = new Map<string, string | null>();
+    updates.set(this.tableStorageKey(cleanTable), serializedRows);
+    updates.set(this.metaStorageKey(cleanTable), serializedMeta);
+    updates.set(this.knownTablesStorageKey(), serializedTables);
+    if (existingFields.length > 0) {
+      updates.set(this.indexStorageKey(cleanTable), serializeJsonSafe(existingFields, `index:${cleanTable}`));
+    }
+
+    if (frame) {
+      for (const [k, v] of updates.entries()) {
+        frame.overlay.set(k, v);
+      }
+      frame.tableCache.set(cleanTable, rows);
+      frame.indexCache.set(cleanTable, nextIndexBundle);
+    } else {
+      this.writeAtomicNonTxKeys(updates);
+      this.cache.set(cleanTable, rows);
+      this.indexCache.set(cleanTable, nextIndexBundle);
+    }
+  }
+
+  private emitOrQueueEvent(event: RealTimeDbEvent, frame?: TransactionFrame | null): void {
+    if (frame) {
+      frame.pendingEvents.push(event);
+      return;
+    }
+    this.notifyListeners(event, true);
   }
 
   private notifyListeners(event: RealTimeDbEvent, broadcast = true): void {
@@ -413,13 +956,14 @@ export class RealTimeDatabase {
       try {
         this.broadcastChannel.postMessage({ namespace: this.namespace, event });
       } catch {
-        // Closed or unavailable
+        // Channel closed
       }
     }
   }
 
   private handleRemoteEvent(event: RealTimeDbEvent): void {
     this.cache.delete(event.table);
+    this.indexCache.delete(event.table);
     this.notifyListeners(event, false);
   }
 
@@ -468,31 +1012,102 @@ export class RealTimeDatabase {
     callback: LiveQueryCallback
   ): () => void {
     const cleanTable = sanitizeTableKey(table);
-    // Initial emit
-    try {
+    callback(this.find(cleanTable, queryOrFn));
+
+    return this.subscribe(cleanTable, () => {
       callback(this.find(cleanTable, queryOrFn));
-    } catch {
-      callback([]);
-    }
-
-    const unsub = this.subscribe(cleanTable, () => {
-      try {
-        callback(this.find(cleanTable, queryOrFn));
-      } catch {
-        callback([]);
-      }
     });
-
-    return unsub;
   }
 
-  // --- CRUD Operations ---
+  // --- Indexes ---
+
+  createIndex(table: string, field: string): string[] {
+    return this.createIndexInternal(table, field, this.activeSyncFrame);
+  }
+
+  private createIndexInternal(table: string, field: string, frame?: TransactionFrame | null): string[] {
+    const cleanTable = sanitizeTableKey(table);
+    const cleanField = String(field ?? '').trim();
+    if (!cleanField || BLOCKED_KEYS.has(cleanField)) {
+      throw new DatabaseSecurityError(`Invalid index field '${cleanField}'.`);
+    }
+    const rows = this.loadTableRows(cleanTable, frame);
+    const existingFields = this.loadIndexFields(cleanTable, frame);
+    if (!existingFields.includes(cleanField)) {
+      existingFields.push(cleanField);
+    }
+    const serialized = serializeJsonSafe(existingFields, `index:${cleanTable}`);
+    const known = this.getKnownTables(frame);
+    if (!known.has(cleanTable)) {
+      if (known.size >= MAX_TABLES) {
+        throw new DatabaseSecurityError(`Maximum database table limit (${MAX_TABLES}) reached.`);
+      }
+      known.add(cleanTable);
+    }
+    const updates = new Map<string, string | null>([
+      [this.indexStorageKey(cleanTable), serialized],
+      [this.knownTablesStorageKey(), serializeJsonSafe(Array.from(known), '__tables__')],
+    ]);
+
+    const rebuilt = this.buildIndexBundle(rows, existingFields);
+    if (frame) {
+      for (const [k, v] of updates.entries()) frame.overlay.set(k, v);
+      frame.indexCache.set(cleanTable, rebuilt);
+    } else {
+      this.writeAtomicNonTxKeys(updates);
+      this.indexCache.set(cleanTable, rebuilt);
+    }
+    return [...existingFields];
+  }
+
+  dropIndex(table: string, field: string): boolean {
+    return this.dropIndexInternal(table, field, this.activeSyncFrame);
+  }
+
+  private dropIndexInternal(table: string, field: string, frame?: TransactionFrame | null): boolean {
+    const cleanTable = sanitizeTableKey(table);
+    const cleanField = String(field ?? '').trim();
+    if (!cleanField || BLOCKED_KEYS.has(cleanField)) return false;
+
+    const existingFields = this.loadIndexFields(cleanTable, frame);
+    const nextFields = existingFields.filter((f) => f !== cleanField);
+    if (nextFields.length === existingFields.length) return false;
+
+    const rows = this.loadTableRows(cleanTable, frame);
+    const serialized = nextFields.length > 0 ? serializeJsonSafe(nextFields, `index:${cleanTable}`) : null;
+    const updates = new Map<string, string | null>([[this.indexStorageKey(cleanTable), serialized]]);
+    const rebuilt = this.buildIndexBundle(rows, nextFields);
+
+    if (frame) {
+      for (const [k, v] of updates.entries()) frame.overlay.set(k, v);
+      frame.indexCache.set(cleanTable, rebuilt);
+    } else {
+      this.writeAtomicNonTxKeys(updates);
+      this.indexCache.set(cleanTable, rebuilt);
+    }
+    return true;
+  }
+
+  indexes(table: string): string[] {
+    return this.indexesInternal(table, this.activeSyncFrame);
+  }
+
+  private indexesInternal(table: string, frame?: TransactionFrame | null): string[] {
+    const cleanTable = sanitizeTableKey(table);
+    return this.loadIndexFields(cleanTable, frame);
+  }
+
+  // --- CRUD Operations (with internal frame routing for strict isolation) ---
 
   save(table: string, record: unknown): Record<string, unknown> {
+    return this.saveInternal(table, record, this.activeSyncFrame);
+  }
+
+  private saveInternal(table: string, record: unknown, frame?: TransactionFrame | null): Record<string, unknown> {
     const cleanTable = sanitizeTableKey(table);
-    const rows = [...this.loadTableRows(cleanTable)];
+    const rows = this.loadTableRows(cleanTable, frame).map((r) => ({ ...r }));
     if (rows.length >= MAX_ROWS_PER_TABLE) {
-      throw new Error(`SecurityError: Row limit (${MAX_ROWS_PER_TABLE}) exceeded for table '${cleanTable}'`);
+      throw new DatabaseSecurityError(`Row limit (${MAX_ROWS_PER_TABLE}) exceeded for table '${cleanTable}'.`);
     }
 
     const copy = cloneCleanRecord(record);
@@ -511,17 +1126,20 @@ export class RealTimeDatabase {
     copy.updated_at = nowIso;
 
     rows.push(copy);
-    this.persistTableRows(cleanTable, rows);
+    this.persistTableRows(cleanTable, rows, frame);
 
-    this.notifyListeners({
-      type: 'insert',
-      table: cleanTable,
-      record: copy,
-      id: copy.id,
-      timestamp: Date.now(),
-    });
+    this.emitOrQueueEvent(
+      {
+        type: 'insert',
+        table: cleanTable,
+        record: { ...copy },
+        id: copy.id,
+        timestamp: Date.now(),
+      },
+      frame
+    );
 
-    return { ...copy };
+    return deepCloneJsonSafe(copy);
   }
 
   insert(table: string, record: unknown): Record<string, unknown> {
@@ -529,11 +1147,21 @@ export class RealTimeDatabase {
   }
 
   saveMany(table: string, records: unknown[]): Array<Record<string, unknown>> {
+    return this.saveManyInternal(table, records, this.activeSyncFrame);
+  }
+
+  private saveManyInternal(
+    table: string,
+    records: unknown[],
+    frame?: TransactionFrame | null
+  ): Array<Record<string, unknown>> {
     const cleanTable = sanitizeTableKey(table);
-    if (!Array.isArray(records)) return [];
-    const rows = [...this.loadTableRows(cleanTable)];
+    if (!Array.isArray(records)) {
+      throw new DatabaseValidationError(`saveMany expects an array of records for table '${cleanTable}'.`);
+    }
+    const rows = this.loadTableRows(cleanTable, frame).map((r) => ({ ...r }));
     if (rows.length + records.length > MAX_ROWS_PER_TABLE) {
-      throw new Error(`SecurityError: Row limit (${MAX_ROWS_PER_TABLE}) exceeded for table '${cleanTable}'`);
+      throw new DatabaseSecurityError(`Row limit (${MAX_ROWS_PER_TABLE}) exceeded for table '${cleanTable}'.`);
     }
 
     const saved: Array<Record<string, unknown>> = [];
@@ -556,15 +1184,18 @@ export class RealTimeDatabase {
       saved.push(copy);
     }
 
-    this.persistTableRows(cleanTable, rows);
-    this.notifyListeners({
-      type: 'batch',
-      table: cleanTable,
-      records: saved,
-      timestamp: Date.now(),
-    });
+    this.persistTableRows(cleanTable, rows, frame);
+    this.emitOrQueueEvent(
+      {
+        type: 'batch',
+        table: cleanTable,
+        records: saved.map((r) => ({ ...r })),
+        timestamp: Date.now(),
+      },
+      frame
+    );
 
-    return saved.map((r) => ({ ...r }));
+    return saved.map((r) => deepCloneJsonSafe(r));
   }
 
   insertMany(table: string, records: unknown[]): Array<Record<string, unknown>> {
@@ -572,30 +1203,110 @@ export class RealTimeDatabase {
   }
 
   all(table: string): Array<Record<string, unknown>> {
+    return this.allInternal(table, this.activeSyncFrame);
+  }
+
+  private allInternal(table: string, frame?: TransactionFrame | null): Array<Record<string, unknown>> {
     const cleanTable = sanitizeTableKey(table);
-    return this.loadTableRows(cleanTable).map((r) => ({ ...r }));
+    return this.loadTableRows(cleanTable, frame).map((r) => deepCloneJsonSafe(r));
   }
 
   find(table: string, queryOrFn: unknown = undefined): Array<Record<string, unknown>> {
-    const rows = this.loadTableRows(table);
+    return this.findInternal(table, queryOrFn, this.activeSyncFrame);
+  }
+
+  private findInternal(
+    table: string,
+    queryOrFn: unknown = undefined,
+    frame?: TransactionFrame | null
+  ): Array<Record<string, unknown>> {
+    const cleanTable = sanitizeTableKey(table);
+    const rows = this.loadTableRows(cleanTable, frame);
     if (queryOrFn === undefined || queryOrFn === null) {
-      return rows.map((r) => ({ ...r }));
+      return rows.map((r) => deepCloneJsonSafe(r));
     }
-    return rows.filter((r) => evaluateFilter(r, queryOrFn)).map((r) => ({ ...r }));
+
+    // Fast path using secondary index for plain single-field equality filter
+    if (
+      typeof queryOrFn === 'object' &&
+      !Array.isArray(queryOrFn) &&
+      queryOrFn !== null
+    ) {
+      const entries = Object.entries(queryOrFn as Record<string, unknown>);
+      if (entries.length === 1) {
+        const [field, expected] = entries[0];
+        if (
+          !field.startsWith('$') &&
+          !BLOCKED_KEYS.has(field) &&
+          (typeof expected !== 'object' || expected === null)
+        ) {
+          const bundle = this.getOrBuildIndexBundle(cleanTable, rows, frame);
+          if (field === 'id') {
+            const idx = bundle.primaryById.get(expected);
+            return idx !== undefined && rows[idx] ? [deepCloneJsonSafe(rows[idx])] : [];
+          }
+          const sec = bundle.secondary.get(field);
+          if (sec) {
+            const matches = sec.get(expected);
+            if (!matches) return [];
+            const out: Array<Record<string, unknown>> = [];
+            for (const idx of matches) {
+              if (rows[idx]) out.push(deepCloneJsonSafe(rows[idx]));
+            }
+            return out;
+          }
+        }
+      }
+    }
+
+    return rows.filter((r) => evaluateFilter(r, queryOrFn)).map((r) => deepCloneJsonSafe(r));
   }
 
   findOne(table: string, queryOrFn: unknown): Record<string, unknown> | null {
-    const rows = this.find(table, queryOrFn);
+    const rows = this.findInternal(table, queryOrFn, this.activeSyncFrame);
+    return rows[0] ?? null;
+  }
+
+  private findOneInternal(
+    table: string,
+    queryOrFn: unknown,
+    frame?: TransactionFrame | null
+  ): Record<string, unknown> | null {
+    const rows = this.findInternal(table, queryOrFn, frame);
     return rows[0] ?? null;
   }
 
   findById(table: string, id: unknown): Record<string, unknown> | null {
-    const rows = this.loadTableRows(table);
+    return this.findByIdInternal(table, id, this.activeSyncFrame);
+  }
+
+  private findByIdInternal(
+    table: string,
+    id: unknown,
+    frame?: TransactionFrame | null
+  ): Record<string, unknown> | null {
+    const cleanTable = sanitizeTableKey(table);
+    const rows = this.loadTableRows(cleanTable, frame);
+    const bundle = this.getOrBuildIndexBundle(cleanTable, rows, frame);
+    const idx = bundle.primaryById.get(id);
+    if (idx !== undefined && rows[idx] && rows[idx].id === id) {
+      return deepCloneJsonSafe(rows[idx]);
+    }
     const found = rows.find((r) => r.id === id);
-    return found ? { ...found } : null;
+    return found ? deepCloneJsonSafe(found) : null;
   }
 
   where(table: string, field: string, op: string, val: unknown): Array<Record<string, unknown>> {
+    return this.whereInternal(table, field, op, val, this.activeSyncFrame);
+  }
+
+  private whereInternal(
+    table: string,
+    field: string,
+    op: string,
+    val: unknown,
+    frame?: TransactionFrame | null
+  ): Array<Record<string, unknown>> {
     const cleanField = String(field ?? '').trim();
     if (BLOCKED_KEYS.has(cleanField)) return [];
     let opKey = '$eq';
@@ -630,13 +1341,20 @@ export class RealTimeDatabase {
       default:
         opKey = '$eq';
     }
-    return this.find(table, { [cleanField]: { [opKey]: val } });
+    return this.findInternal(table, { [cleanField]: { [opKey]: val } }, frame);
   }
 
   query(table: string, options: QueryOptions = {}): Array<Record<string, unknown>> {
-    let results = this.find(table, options.filter);
+    return this.queryInternal(table, options, this.activeSyncFrame);
+  }
 
-    // Sorting
+  private queryInternal(
+    table: string,
+    options: QueryOptions = {},
+    frame?: TransactionFrame | null
+  ): Array<Record<string, unknown>> {
+    let results = this.findInternal(table, options.filter, frame);
+
     if (options.sort) {
       const sortConf: Array<{ field: string; desc: boolean }> = [];
       if (typeof options.sort === 'string') {
@@ -680,7 +1398,6 @@ export class RealTimeDatabase {
       }
     }
 
-    // Offset & Limit
     const offset = typeof options.offset === 'number' && options.offset > 0 ? options.offset : 0;
     if (offset > 0) {
       results = results.slice(offset);
@@ -689,7 +1406,6 @@ export class RealTimeDatabase {
       results = results.slice(0, options.limit);
     }
 
-    // Select projection
     if (Array.isArray(options.select) && options.select.length > 0) {
       const allowed = new Set(options.select.filter((k) => !BLOCKED_KEYS.has(k)));
       results = results.map((row) => {
@@ -705,12 +1421,21 @@ export class RealTimeDatabase {
   }
 
   update(table: string, id: unknown, patch: unknown): Record<string, unknown> | null {
+    return this.updateInternal(table, id, patch, this.activeSyncFrame);
+  }
+
+  private updateInternal(
+    table: string,
+    id: unknown,
+    patch: unknown,
+    frame?: TransactionFrame | null
+  ): Record<string, unknown> | null {
     const cleanTable = sanitizeTableKey(table);
-    const rows = [...this.loadTableRows(cleanTable)];
+    const rows = this.loadTableRows(cleanTable, frame).map((r) => ({ ...r }));
     const idx = rows.findIndex((r) => r.id === id);
     if (idx === -1) return null;
 
-    const oldRecord = { ...rows[idx] };
+    const oldRecord = deepCloneJsonSafe(rows[idx]);
     const cleanPatch = cloneCleanRecord(patch);
     delete cleanPatch.id;
     delete cleanPatch.created_at;
@@ -718,48 +1443,62 @@ export class RealTimeDatabase {
 
     const updated = { ...oldRecord, ...cleanPatch };
     rows[idx] = updated;
-    this.persistTableRows(cleanTable, rows);
+    this.persistTableRows(cleanTable, rows, frame);
 
-    this.notifyListeners({
-      type: 'update',
-      table: cleanTable,
-      record: updated,
-      oldRecord,
-      id,
-      timestamp: Date.now(),
-    });
+    this.emitOrQueueEvent(
+      {
+        type: 'update',
+        table: cleanTable,
+        record: deepCloneJsonSafe(updated),
+        oldRecord,
+        id,
+        timestamp: Date.now(),
+      },
+      frame
+    );
 
-    return { ...updated };
+    return deepCloneJsonSafe(updated);
   }
 
   updateWhere(table: string, filter: unknown, patch: unknown): number {
+    return this.updateWhereInternal(table, filter, patch, this.activeSyncFrame);
+  }
+
+  private updateWhereInternal(
+    table: string,
+    filter: unknown,
+    patch: unknown,
+    frame?: TransactionFrame | null
+  ): number {
     const cleanTable = sanitizeTableKey(table);
-    const rows = [...this.loadTableRows(cleanTable)];
+    const rows = this.loadTableRows(cleanTable, frame).map((r) => ({ ...r }));
     const cleanPatch = cloneCleanRecord(patch);
     delete cleanPatch.id;
     delete cleanPatch.created_at;
-    const nowIso = new Date().toISOString();
-    cleanPatch.updated_at = nowIso;
+    cleanPatch.updated_at = new Date().toISOString();
 
     let updatedCount = 0;
     const updatedRecords: Array<Record<string, unknown>> = [];
 
     for (let i = 0; i < rows.length; i++) {
       if (evaluateFilter(rows[i], filter)) {
-        rows[i] = { ...rows[i], ...cleanPatch };
-        updatedRecords.push(rows[i]);
+        rows[i] = { ...rows[i], ...deepCloneJsonSafe(cleanPatch) };
+        updatedRecords.push(deepCloneJsonSafe(rows[i]));
         updatedCount += 1;
       }
     }
 
     if (updatedCount > 0) {
-      this.persistTableRows(cleanTable, rows);
-      this.notifyListeners({
-        type: 'batch',
-        table: cleanTable,
-        records: updatedRecords,
-        timestamp: Date.now(),
-      });
+      this.persistTableRows(cleanTable, rows, frame);
+      this.emitOrQueueEvent(
+        {
+          type: 'batch',
+          table: cleanTable,
+          records: updatedRecords,
+          timestamp: Date.now(),
+        },
+        frame
+      );
     }
 
     return updatedCount;
@@ -770,35 +1509,51 @@ export class RealTimeDatabase {
     query: unknown,
     record: unknown
   ): { record: Record<string, unknown>; upserted: boolean } {
-    const existing = this.findOne(table, query);
+    return this.upsertInternal(table, query, record, this.activeSyncFrame);
+  }
+
+  private upsertInternal(
+    table: string,
+    query: unknown,
+    record: unknown,
+    frame?: TransactionFrame | null
+  ): { record: Record<string, unknown>; upserted: boolean } {
+    const existing = this.findOneInternal(table, query, frame);
     if (existing) {
-      const updated = this.update(table, existing.id, record);
+      const updated = this.updateInternal(table, existing.id, record, frame);
       return { record: updated ?? existing, upserted: false };
     }
     const combined = {
-      ...(typeof query === 'object' && query !== null ? query : {}),
-      ...(typeof record === 'object' && record !== null ? record : {}),
+      ...(typeof query === 'object' && query !== null ? (query as Record<string, unknown>) : {}),
+      ...(typeof record === 'object' && record !== null ? (record as Record<string, unknown>) : {}),
     };
-    const saved = this.save(table, combined);
+    const saved = this.saveInternal(table, combined, frame);
     return { record: saved, upserted: true };
   }
 
   delete(table: string, id: unknown): boolean {
+    return this.deleteInternal(table, id, this.activeSyncFrame);
+  }
+
+  private deleteInternal(table: string, id: unknown, frame?: TransactionFrame | null): boolean {
     const cleanTable = sanitizeTableKey(table);
-    const rows = this.loadTableRows(cleanTable);
+    const rows = this.loadTableRows(cleanTable, frame);
     const target = rows.find((r) => r.id === id);
     if (!target) return false;
 
-    const remaining = rows.filter((r) => r.id !== id);
-    this.persistTableRows(cleanTable, remaining);
+    const remaining = rows.filter((r) => r.id !== id).map((r) => ({ ...r }));
+    this.persistTableRows(cleanTable, remaining, frame);
 
-    this.notifyListeners({
-      type: 'delete',
-      table: cleanTable,
-      record: target,
-      id,
-      timestamp: Date.now(),
-    });
+    this.emitOrQueueEvent(
+      {
+        type: 'delete',
+        table: cleanTable,
+        record: deepCloneJsonSafe(target),
+        id,
+        timestamp: Date.now(),
+      },
+      frame
+    );
 
     return true;
   }
@@ -808,40 +1563,54 @@ export class RealTimeDatabase {
   }
 
   deleteWhere(table: string, filter: unknown): number {
+    return this.deleteWhereInternal(table, filter, this.activeSyncFrame);
+  }
+
+  private deleteWhereInternal(table: string, filter: unknown, frame?: TransactionFrame | null): number {
     const cleanTable = sanitizeTableKey(table);
-    const rows = this.loadTableRows(cleanTable);
+    const rows = this.loadTableRows(cleanTable, frame);
     const remaining: Array<Record<string, unknown>> = [];
     const deleted: Array<Record<string, unknown>> = [];
 
     for (const r of rows) {
       if (evaluateFilter(r, filter)) {
-        deleted.push(r);
+        deleted.push(deepCloneJsonSafe(r));
       } else {
-        remaining.push(r);
+        remaining.push({ ...r });
       }
     }
 
     if (deleted.length > 0) {
-      this.persistTableRows(cleanTable, remaining);
-      this.notifyListeners({
-        type: 'batch',
-        table: cleanTable,
-        records: deleted,
-        timestamp: Date.now(),
-      });
+      this.persistTableRows(cleanTable, remaining, frame);
+      this.emitOrQueueEvent(
+        {
+          type: 'batch',
+          table: cleanTable,
+          records: deleted,
+          timestamp: Date.now(),
+        },
+        frame
+      );
     }
 
     return deleted.length;
   }
 
   clear(table: string): boolean {
+    return this.clearInternal(table, this.activeSyncFrame);
+  }
+
+  private clearInternal(table: string, frame?: TransactionFrame | null): boolean {
     const cleanTable = sanitizeTableKey(table);
-    this.persistTableRows(cleanTable, []);
-    this.notifyListeners({
-      type: 'clear',
-      table: cleanTable,
-      timestamp: Date.now(),
-    });
+    this.persistTableRows(cleanTable, [], frame);
+    this.emitOrQueueEvent(
+      {
+        type: 'clear',
+        table: cleanTable,
+        timestamp: Date.now(),
+      },
+      frame
+    );
     return true;
   }
 
@@ -850,32 +1619,59 @@ export class RealTimeDatabase {
   }
 
   count(table: string, filter?: unknown): number {
-    return this.find(table, filter).length;
+    return this.findInternal(table, filter, this.activeSyncFrame).length;
   }
 
   exists(table: string, filter?: unknown): boolean {
-    return this.find(table, filter).length > 0;
+    return this.findInternal(table, filter, this.activeSyncFrame).length > 0;
   }
 
   // --- Aggregations ---
 
   sum(table: string, field: string, filter?: unknown): number {
+    return this.sumInternal(table, field, filter, this.activeSyncFrame);
+  }
+
+  private sumInternal(
+    table: string,
+    field: string,
+    filter?: unknown,
+    frame?: TransactionFrame | null
+  ): number {
     const cleanField = String(field ?? '').trim();
     if (BLOCKED_KEYS.has(cleanField)) return 0;
-    const rows = this.find(table, filter);
+    const rows = this.findInternal(table, filter, frame);
     return rows.reduce((acc, r) => acc + (Number(r[cleanField]) || 0), 0);
   }
 
   avg(table: string, field: string, filter?: unknown): number {
-    const rows = this.find(table, filter);
+    return this.avgInternal(table, field, filter, this.activeSyncFrame);
+  }
+
+  private avgInternal(
+    table: string,
+    field: string,
+    filter?: unknown,
+    frame?: TransactionFrame | null
+  ): number {
+    const rows = this.findInternal(table, filter, frame);
     if (rows.length === 0) return 0;
-    return this.sum(table, field, filter) / rows.length;
+    return this.sumInternal(table, field, filter, frame) / rows.length;
   }
 
   min(table: string, field: string, filter?: unknown): number | null {
+    return this.minInternal(table, field, filter, this.activeSyncFrame);
+  }
+
+  private minInternal(
+    table: string,
+    field: string,
+    filter?: unknown,
+    frame?: TransactionFrame | null
+  ): number | null {
     const cleanField = String(field ?? '').trim();
     if (BLOCKED_KEYS.has(cleanField)) return null;
-    const rows = this.find(table, filter);
+    const rows = this.findInternal(table, filter, frame);
     if (rows.length === 0) return null;
     let minVal = Infinity;
     for (const r of rows) {
@@ -886,9 +1682,18 @@ export class RealTimeDatabase {
   }
 
   max(table: string, field: string, filter?: unknown): number | null {
+    return this.maxInternal(table, field, filter, this.activeSyncFrame);
+  }
+
+  private maxInternal(
+    table: string,
+    field: string,
+    filter?: unknown,
+    frame?: TransactionFrame | null
+  ): number | null {
     const cleanField = String(field ?? '').trim();
     if (BLOCKED_KEYS.has(cleanField)) return null;
-    const rows = this.find(table, filter);
+    const rows = this.findInternal(table, filter, frame);
     if (rows.length === 0) return null;
     let maxVal = -Infinity;
     for (const r of rows) {
@@ -899,9 +1704,13 @@ export class RealTimeDatabase {
   }
 
   distinct(table: string, field: string): unknown[] {
+    return this.distinctInternal(table, field, this.activeSyncFrame);
+  }
+
+  private distinctInternal(table: string, field: string, frame?: TransactionFrame | null): unknown[] {
     const cleanField = String(field ?? '').trim();
     if (BLOCKED_KEYS.has(cleanField)) return [];
-    const rows = this.loadTableRows(table);
+    const rows = this.loadTableRows(table, frame);
     const set = new Set();
     const out: unknown[] = [];
     for (const r of rows) {
@@ -915,56 +1724,46 @@ export class RealTimeDatabase {
   }
 
   groupBy(table: string, field: string): Record<string, Array<Record<string, unknown>>> {
+    return this.groupByInternal(table, field, this.activeSyncFrame);
+  }
+
+  private groupByInternal(
+    table: string,
+    field: string,
+    frame?: TransactionFrame | null
+  ): Record<string, Array<Record<string, unknown>>> {
     const cleanField = String(field ?? '').trim();
     if (BLOCKED_KEYS.has(cleanField)) return {};
-    const rows = this.loadTableRows(table);
+    const rows = this.loadTableRows(table, frame);
     const groups: Record<string, Array<Record<string, unknown>>> = {};
     for (const r of rows) {
       const key = String(r[cleanField] ?? 'null');
       if (!groups[key]) groups[key] = [];
-      groups[key].push({ ...r });
+      groups[key].push(deepCloneJsonSafe(r));
     }
     return groups;
   }
 
   seed(table: string, records: unknown[]): number {
-    const cleanTable = sanitizeTableKey(table);
-    const rows = this.loadTableRows(cleanTable);
-    if (rows.length > 0) return 0;
-    this.saveMany(cleanTable, records);
-    return records.length;
+    return this.seedInternal(table, records, this.activeSyncFrame);
   }
 
-  // --- Transactions ---
-
-  transaction<T>(action: (tx: RealTimeDatabase) => T): T {
-    // Take snapshot of in-memory cache
-    const snapshotKeys = Array.from(this.cache.keys());
-    const snapshot: Record<string, string> = {};
-    for (const k of snapshotKeys) {
-      snapshot[k] = JSON.stringify(this.cache.get(k));
-    }
-
-    try {
-      return action(this);
-    } catch (err) {
-      // Rollback
-      for (const [k, serialized] of Object.entries(snapshot)) {
-        try {
-          const parsed = JSON.parse(serialized);
-          this.persistTableRows(k, parsed);
-        } catch {
-          // ignore
-        }
-      }
-      throw err;
-    }
+  private seedInternal(table: string, records: unknown[], frame?: TransactionFrame | null): number {
+    const cleanTable = sanitizeTableKey(table);
+    const rows = this.loadTableRows(cleanTable, frame);
+    if (rows.length > 0) return 0;
+    this.saveManyInternal(cleanTable, records, frame);
+    return Array.isArray(records) ? records.length : 0;
   }
 
   // --- Metadata & Diagnostics ---
 
   tables(): string[] {
-    return Array.from(this.getKnownTables()).sort();
+    return this.tablesInternal(this.activeSyncFrame);
+  }
+
+  private tablesInternal(frame?: TransactionFrame | null): string[] {
+    return Array.from(this.getKnownTables(frame)).sort();
   }
 
   listTables(): string[] {
@@ -972,22 +1771,50 @@ export class RealTimeDatabase {
   }
 
   dropTable(table: string): boolean {
+    return this.dropTableInternal(table, this.activeSyncFrame);
+  }
+
+  private dropTableInternal(table: string, frame?: TransactionFrame | null): boolean {
+    this.assertNotDestroyed();
     const cleanTable = sanitizeTableKey(table);
-    this.storage.removeItem(this.tableStorageKey(cleanTable));
-    this.storage.removeItem(this.metaStorageKey(cleanTable));
-    this.cache.delete(cleanTable);
-    this.unregisterTable(cleanTable);
-    this.notifyListeners({
-      type: 'clear',
-      table: cleanTable,
-      timestamp: Date.now(),
-    });
+    const known = this.getKnownTables(frame);
+    known.delete(cleanTable);
+
+    const updates = new Map<string, string | null>([
+      [this.tableStorageKey(cleanTable), null],
+      [this.metaStorageKey(cleanTable), null],
+      [this.indexStorageKey(cleanTable), null],
+      [this.knownTablesStorageKey(), serializeJsonSafe(Array.from(known), '__tables__')],
+    ]);
+
+    if (frame) {
+      for (const [k, v] of updates.entries()) frame.overlay.set(k, v);
+      frame.tableCache.delete(cleanTable);
+      frame.indexCache.delete(cleanTable);
+    } else {
+      this.writeAtomicNonTxKeys(updates);
+      this.cache.delete(cleanTable);
+      this.indexCache.delete(cleanTable);
+    }
+
+    this.emitOrQueueEvent(
+      {
+        type: 'clear',
+        table: cleanTable,
+        timestamp: Date.now(),
+      },
+      frame
+    );
     return true;
   }
 
   schema(table: string): TableSchemaInfo {
+    return this.schemaInternal(table, this.activeSyncFrame);
+  }
+
+  private schemaInternal(table: string, frame?: TransactionFrame | null): TableSchemaInfo {
     const cleanTable = sanitizeTableKey(table);
-    const rows = this.loadTableRows(cleanTable);
+    const rows = this.loadTableRows(cleanTable, frame);
     const fieldsSet = new Set<string>();
     for (const r of rows) {
       for (const k of Object.keys(r)) {
@@ -997,15 +1824,18 @@ export class RealTimeDatabase {
 
     let updatedAt: string | null = null;
     let sizeBytes = 0;
-    try {
-      const metaRaw = this.storage.getItem(this.metaStorageKey(cleanTable));
-      if (metaRaw) {
-        const m = JSON.parse(metaRaw);
-        updatedAt = m.updatedAt ?? null;
-        sizeBytes = Number(m.sizeBytes ?? 0);
+    const metaKey = this.metaStorageKey(cleanTable);
+    const metaRaw = this.rawGet(metaKey, frame);
+    if (metaRaw !== null && metaRaw !== '') {
+      const m = this.parseJsonStrictly<Record<string, unknown>>(metaRaw, metaKey);
+      if (typeof m !== 'object' || m === null || Array.isArray(m)) {
+        throw new DatabaseCorruptionError(`Corrupted metadata object at '${metaKey}'.`, { key: metaKey });
       }
-    } catch {
-      // ignore
+      updatedAt = typeof m.updatedAt === 'string' ? m.updatedAt : null;
+      sizeBytes = Number(m.sizeBytes ?? 0);
+      if (!Number.isFinite(sizeBytes) || sizeBytes < 0) {
+        throw new DatabaseCorruptionError(`Corrupted sizeBytes in metadata at '${metaKey}'.`, { key: metaKey });
+      }
     }
 
     return {
@@ -1014,6 +1844,7 @@ export class RealTimeDatabase {
       fields: Array.from(fieldsSet),
       updatedAt,
       sizeBytes,
+      indexes: this.indexesInternal(cleanTable, frame),
     };
   }
 
@@ -1022,11 +1853,15 @@ export class RealTimeDatabase {
   }
 
   stats(): DatabaseStats {
-    const tableNames = this.tables();
+    return this.statsInternal(this.activeSyncFrame);
+  }
+
+  private statsInternal(frame?: TransactionFrame | null): DatabaseStats {
+    const tableNames = this.tablesInternal(frame);
     let totalRows = 0;
     let totalBytes = 0;
     const tableStats = tableNames.map((name) => {
-      const s = this.schema(name);
+      const s = this.schemaInternal(name, frame);
       totalRows += s.rowCount;
       totalBytes += s.sizeBytes;
       return {
@@ -1046,33 +1881,393 @@ export class RealTimeDatabase {
   }
 
   export(table?: string): Record<string, unknown> {
+    return this.exportInternal(table, this.activeSyncFrame);
+  }
+
+  private exportInternal(table?: string, frame?: TransactionFrame | null): Record<string, unknown> {
     if (table) {
       const cleanTable = sanitizeTableKey(table);
-      return { [cleanTable]: this.all(cleanTable) };
+      return { [cleanTable]: this.allInternal(cleanTable, frame) };
     }
     const out: Record<string, unknown> = {};
-    for (const t of this.tables()) {
-      out[t] = this.all(t);
+    for (const t of this.tablesInternal(frame)) {
+      out[t] = this.allInternal(t, frame);
     }
     return out;
   }
 
   import(table: string, data: unknown, options?: { mode?: 'replace' | 'append' }): number {
+    return this.importInternal(table, data, options, this.activeSyncFrame);
+  }
+
+  private importInternal(
+    table: string,
+    data: unknown,
+    options?: { mode?: 'replace' | 'append' },
+    frame?: TransactionFrame | null
+  ): number {
     const cleanTable = sanitizeTableKey(table);
     const mode = options?.mode ?? 'replace';
     if (!Array.isArray(data)) {
-      throw new Error(`Invalid import data for table '${cleanTable}': expected an array of objects.`);
+      throw new DatabaseValidationError(
+        `Invalid import data for table '${cleanTable}': expected an array of objects.`
+      );
     }
+
+    // Wrap non-transactional import inside a transaction so partial failures (e.g. validation
+    // error on item #5 after replace cleared the table) roll back completely!
+    if (!frame) {
+      return this.transaction((tx) => tx.import(cleanTable, data, options));
+    }
+
     if (mode === 'replace') {
-      this.clear(cleanTable);
+      this.clearInternal(cleanTable, frame);
     }
-    this.saveMany(cleanTable, data);
+    this.saveManyInternal(cleanTable, data, frame);
     return data.length;
+  }
+
+  // --- Transactions (ACID Atomicity, Complete Rollback, Isolation, Savepoints, Async Safety) ---
+
+  private acquireMutex(): Promise<void> {
+    if (!this.txMutexLocked) {
+      this.txMutexLocked = true;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.txWaitQueue.push(resolve);
+    });
+  }
+
+  private releaseMutex(): void {
+    const next = this.txWaitQueue.shift();
+    if (next) {
+      next();
+    } else {
+      this.txMutexLocked = false;
+    }
+  }
+
+  private cloneIndexBundle(bundle: IndexBundle): IndexBundle {
+    const secondary = new Map<string, Map<unknown, Set<number>>>();
+    for (const [f, buckets] of bundle.secondary.entries()) {
+      const nextBuckets = new Map<unknown, Set<number>>();
+      for (const [val, set] of buckets.entries()) {
+        nextBuckets.set(val, new Set(set));
+      }
+      secondary.set(f, nextBuckets);
+    }
+    return {
+      primaryById: new Map(bundle.primaryById),
+      fields: [...bundle.fields],
+      secondary,
+    };
+  }
+
+  private createScopedTxHandle(frame: TransactionFrame, localGuard: { settled: boolean }): DbTransactionSession {
+    const assertOpen = () => {
+      if (frame.settled || localGuard.settled) {
+        throw new DatabaseTransactionError(
+          'Cannot use transaction handle after transaction has already settled (ensure all async operations inside transaction are awaited).'
+        );
+      }
+    };
+
+    const handle: DbTransactionSession = {
+      save: (t, r) => { assertOpen(); return this.saveInternal(t, r, frame); },
+      insert: (t, r) => { assertOpen(); return this.saveInternal(t, r, frame); },
+      saveMany: (t, rs) => { assertOpen(); return this.saveManyInternal(t, rs, frame); },
+      insertMany: (t, rs) => { assertOpen(); return this.saveManyInternal(t, rs, frame); },
+      all: (t) => { assertOpen(); return this.allInternal(t, frame); },
+      find: (t, q) => { assertOpen(); return this.findInternal(t, q, frame); },
+      findOne: (t, q) => { assertOpen(); return this.findOneInternal(t, q, frame); },
+      findById: (t, id) => { assertOpen(); return this.findByIdInternal(t, id, frame); },
+      where: (t, f, op, v) => { assertOpen(); return this.whereInternal(t, f, op, v, frame); },
+      query: (t, opts) => { assertOpen(); return this.queryInternal(t, opts, frame); },
+      update: (t, id, p) => { assertOpen(); return this.updateInternal(t, id, p, frame); },
+      updateWhere: (t, f, p) => { assertOpen(); return this.updateWhereInternal(t, f, p, frame); },
+      upsert: (t, q, r) => { assertOpen(); return this.upsertInternal(t, q, r, frame); },
+      delete: (t, id) => { assertOpen(); return this.deleteInternal(t, id, frame); },
+      remove: (t, id) => { assertOpen(); return this.deleteInternal(t, id, frame); },
+      deleteWhere: (t, f) => { assertOpen(); return this.deleteWhereInternal(t, f, frame); },
+      clear: (t) => { assertOpen(); return this.clearInternal(t, frame); },
+      truncate: (t) => { assertOpen(); return this.clearInternal(t, frame); },
+      count: (t, f) => { assertOpen(); return this.findInternal(t, f, frame).length; },
+      exists: (t, f) => { assertOpen(); return this.findInternal(t, f, frame).length > 0; },
+      sum: (t, f, flt) => { assertOpen(); return this.sumInternal(t, f, flt, frame); },
+      avg: (t, f, flt) => { assertOpen(); return this.avgInternal(t, f, flt, frame); },
+      min: (t, f, flt) => { assertOpen(); return this.minInternal(t, f, flt, frame); },
+      max: (t, f, flt) => { assertOpen(); return this.maxInternal(t, f, flt, frame); },
+      distinct: (t, f) => { assertOpen(); return this.distinctInternal(t, f, frame); },
+      groupBy: (t, f) => { assertOpen(); return this.groupByInternal(t, f, frame); },
+      seed: (t, rs) => { assertOpen(); return this.seedInternal(t, rs, frame); },
+      tables: () => { assertOpen(); return this.tablesInternal(frame); },
+      listTables: () => { assertOpen(); return this.tablesInternal(frame); },
+      dropTable: (t) => { assertOpen(); return this.dropTableInternal(t, frame); },
+      schema: (t) => { assertOpen(); return this.schemaInternal(t, frame); },
+      describe: (t) => { assertOpen(); return this.schemaInternal(t, frame); },
+      stats: () => { assertOpen(); return this.statsInternal(frame); },
+      export: (t) => { assertOpen(); return this.exportInternal(t, frame); },
+      import: (t, d, o) => { assertOpen(); return this.importInternal(t, d, o, frame); },
+      createIndex: (t, f) => { assertOpen(); return this.createIndexInternal(t, f, frame); },
+      dropIndex: (t, f) => { assertOpen(); return this.dropIndexInternal(t, f, frame); },
+      indexes: (t) => { assertOpen(); return this.indexesInternal(t, frame); },
+      transaction: <T>(nestedAction: (tx: DbTransactionSession) => T): T => {
+        assertOpen();
+        return this.runSavepointTransaction(frame, nestedAction);
+      },
+    };
+    return handle;
+  }
+
+  private runSavepointTransaction<T>(
+    frame: TransactionFrame,
+    action: (tx: DbTransactionSession) => T
+  ): T {
+    const savedOverlay = new Map(frame.overlay);
+    const savedTableCache = new Map<string, Array<Record<string, unknown>>>();
+    for (const [t, rows] of frame.tableCache.entries()) {
+      savedTableCache.set(t, rows.map((r) => deepCloneJsonSafe(r)));
+    }
+    const savedIndexCache = new Map<string, IndexBundle>();
+    for (const [t, bundle] of frame.indexCache.entries()) {
+      savedIndexCache.set(t, this.cloneIndexBundle(bundle));
+    }
+    const savedPendingCount = frame.pendingEvents.length;
+
+    const restoreSavepoint = () => {
+      frame.overlay = savedOverlay;
+      frame.tableCache = savedTableCache;
+      frame.indexCache = savedIndexCache;
+      frame.pendingEvents.length = savedPendingCount;
+    };
+
+    const childGuard = { settled: false };
+    const childHandle = this.createScopedTxHandle(frame, childGuard);
+
+    const prevSyncFrame = this.activeSyncFrame;
+    this.activeSyncFrame = frame;
+    let rawResult: T;
+    try {
+      rawResult = action(childHandle);
+    } catch (err) {
+      this.activeSyncFrame = prevSyncFrame;
+      childGuard.settled = true;
+      restoreSavepoint();
+      throw err;
+    }
+    this.activeSyncFrame = prevSyncFrame;
+
+    if (isPromiseLike(rawResult)) {
+      return Promise.resolve(rawResult).then(
+        (resolved) => {
+          childGuard.settled = true;
+          return resolved;
+        },
+        (err) => {
+          childGuard.settled = true;
+          restoreSavepoint();
+          throw err;
+        }
+      ) as unknown as T;
+    }
+
+    childGuard.settled = true;
+    return rawResult;
+  }
+
+  private commitRootFrame(frame: TransactionFrame): void {
+    const preCommitBackup = new Map<string, string | null>();
+    for (const key of frame.overlay.keys()) {
+      preCommitBackup.set(key, this.wrapStorageOp('read', key, () => this.storage.getItem(key)));
+    }
+
+    const writtenKeys: string[] = [];
+    try {
+      for (const [key, val] of frame.overlay.entries()) {
+        if (val === null) {
+          this.wrapStorageOp('delete', key, () => this.storage.removeItem(key));
+        } else {
+          this.wrapStorageOp('write', key, () => this.storage.setItem(key, val));
+        }
+        writtenKeys.push(key);
+      }
+    } catch (commitErr) {
+      const rollbackErrors: unknown[] = [];
+      for (let i = writtenKeys.length - 1; i >= 0; i--) {
+        const key = writtenKeys[i];
+        const prev = preCommitBackup.get(key) ?? null;
+        try {
+          if (prev === null) {
+            this.wrapStorageOp('delete', key, () => this.storage.removeItem(key));
+          } else {
+            this.wrapStorageOp('write', key, () => this.storage.setItem(key, prev));
+          }
+        } catch (rbErr) {
+          rollbackErrors.push(rbErr);
+        }
+      }
+      this.cache.clear();
+      this.indexCache.clear();
+      frame.settled = true;
+      frame.pendingEvents.length = 0;
+
+      if (rollbackErrors.length > 0) {
+        throw new DatabaseTransactionError(
+          `Transaction commit failed AND storage rollback encountered errors: ${rollbackErrors.map((e) => (e instanceof Error ? e.message : String(e))).join('; ')}. Commit error: ${commitErr instanceof Error ? commitErr.message : String(commitErr)}`,
+          'ROLLBACK_FAILED',
+          commitErr
+        );
+      }
+      throw commitErr;
+    }
+
+    // Apply committed state into persistent memory cache & indexes
+    const tablePrefix = `${this.namespace}table:`;
+    const indexPrefix = `${this.namespace}index:`;
+    for (const [key, val] of frame.overlay.entries()) {
+      if (key.startsWith(tablePrefix)) {
+        const tableName = key.slice(tablePrefix.length);
+        if (val === null) {
+          this.cache.delete(tableName);
+          this.indexCache.delete(tableName);
+        } else {
+          const cachedRows = frame.tableCache.get(tableName);
+          if (cachedRows) {
+            this.cache.set(tableName, cachedRows.map((r) => deepCloneJsonSafe(r)));
+          } else {
+            this.cache.delete(tableName);
+          }
+        }
+      } else if (key.startsWith(indexPrefix)) {
+        const tableName = key.slice(indexPrefix.length);
+        if (val === null) {
+          this.indexCache.delete(tableName);
+        } else {
+          const cachedIdx = frame.indexCache.get(tableName);
+          if (cachedIdx) {
+            this.indexCache.set(tableName, this.cloneIndexBundle(cachedIdx));
+          } else {
+            this.indexCache.delete(tableName);
+          }
+        }
+      }
+    }
+    for (const [t, bundle] of frame.indexCache.entries()) {
+      if (!this.indexCache.has(t) && frame.tableCache.has(t)) {
+        this.indexCache.set(t, this.cloneIndexBundle(bundle));
+      }
+    }
+
+    const eventsToEmit = [...frame.pendingEvents];
+    frame.pendingEvents.length = 0;
+    frame.settled = true;
+
+    for (const evt of eventsToEmit) {
+      this.notifyListeners(evt, true);
+    }
+  }
+
+  private rollbackRootFrame(frame: TransactionFrame): void {
+    frame.settled = true;
+    frame.overlay.clear();
+    frame.tableCache.clear();
+    frame.indexCache.clear();
+    frame.pendingEvents.length = 0;
+  }
+
+  private executeRootTransactionBody<T>(action: (tx: DbTransactionSession) => T): T {
+    const frame: TransactionFrame = {
+      overlay: new Map(),
+      tableCache: new Map(),
+      indexCache: new Map(),
+      pendingEvents: [],
+      settled: false,
+    };
+    const rootGuard = { settled: false };
+    const txHandle = this.createScopedTxHandle(frame, rootGuard);
+
+    const prevSyncFrame = this.activeSyncFrame;
+    this.activeSyncFrame = frame;
+    let rawResult: T;
+    try {
+      rawResult = action(txHandle);
+    } catch (err) {
+      this.activeSyncFrame = prevSyncFrame;
+      rootGuard.settled = true;
+      this.rollbackRootFrame(frame);
+      this.releaseMutex();
+      throw err;
+    }
+    this.activeSyncFrame = prevSyncFrame;
+
+    if (isPromiseLike(rawResult)) {
+      return Promise.resolve(rawResult).then(
+        (resolved) => {
+          try {
+            rootGuard.settled = true;
+            this.commitRootFrame(frame);
+            return resolved;
+          } finally {
+            this.releaseMutex();
+          }
+        },
+        (err) => {
+          try {
+            rootGuard.settled = true;
+            this.rollbackRootFrame(frame);
+            throw err;
+          } finally {
+            this.releaseMutex();
+          }
+        }
+      ) as unknown as T;
+    }
+
+    try {
+      rootGuard.settled = true;
+      this.commitRootFrame(frame);
+      return rawResult;
+    } finally {
+      this.releaseMutex();
+    }
+  }
+
+  transaction<T>(action: (tx: DbTransactionSession) => T): T {
+    this.assertNotDestroyed();
+    if (typeof action !== 'function') {
+      throw new DatabaseTransactionError('transaction() requires a callback function.');
+    }
+
+    // Re-entrant synchronous nested call (e.g., db.transaction(() => db.transaction(...)))
+    if (this.activeSyncFrame) {
+      return this.runSavepointTransaction(this.activeSyncFrame, action);
+    }
+
+    // Fast synchronous path when mutex is uncontended (maintains backward compatibility
+    // with synchronous db.transaction(tx => ...) callers while upgrading seamlessly
+    // to async Promise settlement if the callback returns a Promise)
+    if (!this.txMutexLocked) {
+      this.txMutexLocked = true;
+      return this.executeRootTransactionBody(action);
+    }
+
+    // Contended path: another async transaction holds the mutex; queue sequentially in FIFO order
+    return this.acquireMutex().then(() =>
+      this.executeRootTransactionBody(action)
+    ) as unknown as T;
+  }
+
+  clearCache(): void {
+    this.cache.clear();
+    this.indexCache.clear();
   }
 
   destroy(): void {
     this.isDestroyed = true;
     this.listeners.clear();
+    this.cache.clear();
+    this.indexCache.clear();
     if (this.broadcastChannel) {
       try {
         this.broadcastChannel.close();
@@ -1080,6 +2275,10 @@ export class RealTimeDatabase {
         // ignore
       }
       this.broadcastChannel = null;
+    }
+    if (this.storageListener && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('storage', this.storageListener);
+      this.storageListener = null;
     }
   }
 }

@@ -30,6 +30,7 @@ import {
   ServerWorkspaceStore,
   type GitHubSessionData,
 } from './server/oauthSession.ts';
+import { ServerDatabaseManager } from './server/jsonDbStorage.ts';
 
 let cachedCompilerPromise: Promise<typeof import('./src/compiler/index.ts')> | null = null;
 
@@ -55,23 +56,30 @@ const WORKER_SCRIPT_PATH = path.resolve(__dirname, 'server', 'sandboxWorker.ts')
 const WORKER_RESULT_PREFIX = '__PS_WORKER_RESULT__:';
 const DIST_DIR = path.resolve(__dirname, 'dist');
 
-function resolveListenPort(): number {
+export function resolveListenPort(): number {
   const envPort = process.env.PORT?.trim();
   const nginxPort = process.env.NGINX_PORT?.trim();
   if (envPort && (!nginxPort || envPort !== nginxPort)) {
     const parsed = Number(envPort);
-    if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
-      return parsed;
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      throw new ServerConfigurationError(
+        `Invalid PORT "${envPort}": expected an integer between 1 and 65535.`
+      );
     }
+    return parsed;
   }
-  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT);
-  if (Number.isInteger(defaultAppPort) && defaultAppPort > 0 && defaultAppPort <= 65535) {
+  const rawDefaultAppPort = process.env.DEFAULT_APP_PORT?.trim();
+  if (rawDefaultAppPort) {
+    const defaultAppPort = Number(rawDefaultAppPort);
+    if (!Number.isInteger(defaultAppPort) || defaultAppPort < 1 || defaultAppPort > 65535) {
+      throw new ServerConfigurationError(
+        `Invalid DEFAULT_APP_PORT "${rawDefaultAppPort}": expected an integer between 1 and 65535.`
+      );
+    }
     return defaultAppPort;
   }
   return 3000;
 }
-
-const PORT = resolveListenPort();
 
 // Resource & DoS Exhaustion Caps
 const MAX_SOURCE_CHARS = 100_000;
@@ -1467,6 +1475,7 @@ export interface SandboxServerAppOptions {
   enforceIpBinding?: boolean;
   workspaceDir?: string;
   stateStoreDir?: string;
+  dbDir?: string;
 }
 
 export function createSandboxServerApp(options: SandboxServerAppOptions = {}): Express {
@@ -1834,6 +1843,13 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
 
   const githubOAuthStates = new GitHubOAuthStateStore(sessionSecret, options.stateStoreDir);
   const workspaceStore = new ServerWorkspaceStore(options.workspaceDir);
+  const configuredDbDir = options.dbDir ?? readNormalizedEnvVar(process.env.POWERSCRIPT_DB_DIR);
+  const serverDbManager = configuredDbDir
+    ? new ServerDatabaseManager({ rootDir: configuredDbDir })
+    : null;
+  if (serverDbManager) {
+    serverDbManager.verifyWritable();
+  }
   const oauthRateLimiter = new SlidingWindowRateLimiter(RATE_WINDOW_MS, 40);
 
   const isCookieHttps = (req: Request, trustedProxyUsed: boolean): boolean => {
@@ -2095,8 +2111,14 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
   app.get('/api/workspace/projects', (req: Request, res: Response) => {
     const ctx = requireGitHubSession(req, res, false);
     if (!ctx) return;
-    const projects = workspaceStore.listProjects(ctx.session.user.id);
-    res.json({ projects });
+    try {
+      const projects = workspaceStore.listProjects(ctx.session.user.id);
+      res.json({ projects });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load workspace projects due to storage error.',
+      });
+    }
   });
 
   app.post('/api/workspace/projects', (req: Request, res: Response) => {
@@ -2913,10 +2935,37 @@ export function createSandboxServerApp(options: SandboxServerAppOptions = {}): E
 }
 
 async function startServer(): Promise<void> {
+  const listenPort = resolveListenPort();
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!existsSync(WORKER_SCRIPT_PATH)) {
+    throw new ServerConfigurationError(
+      `Sandbox worker entrypoint missing at "${WORKER_SCRIPT_PATH}".`
+    );
+  }
+
+  const dbRootDir =
+    readNormalizedEnvVar(process.env.POWERSCRIPT_DB_DIR) ?? path.join(process.cwd(), '.powerscript-db');
+  const dbManager = new ServerDatabaseManager({ rootDir: dbRootDir });
+  dbManager.verifyWritable();
+
+  if (isProd) {
+    const allowMissingDist =
+      readNormalizedEnvVar(process.env.POWERSCRIPT_ALLOW_MISSING_DIST)?.toLowerCase() === 'true';
+    const indexHtmlPath = path.join(DIST_DIR, 'index.html');
+    if ((!existsSync(DIST_DIR) || !existsSync(indexHtmlPath)) && !allowMissingDist) {
+      throw new ServerConfigurationError(
+        `Production frontend bundle missing at "${indexHtmlPath}". Run "npm run build" before starting production server.`
+      );
+    }
+  }
+
   await getCompilerModule();
   const osCaps = probeOsSandboxCapabilities();
-  const app = createSandboxServerApp({ osCapabilitiesOverride: osCaps });
-  const isProd = process.env.NODE_ENV === 'production';
+  const app = createSandboxServerApp({
+    osCapabilitiesOverride: osCaps,
+    dbDir: dbRootDir,
+  });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -2940,15 +2989,16 @@ async function startServer(): Promise<void> {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `[PowerScript Sandbox Server] Listening on http://0.0.0.0:${PORT} | mode=${resolveDeploymentMode()} | osSandboxEnforced=${osCaps.enforced}`
-    );
-  });
-
-  server.once('error', (err) => {
-    console.error('[PowerScript Server Listen Error]', err);
-    process.exit(1);
+  const server = await new Promise<ReturnType<Express['listen']>>((resolve, reject) => {
+    const srv = app.listen(listenPort, '0.0.0.0', () => {
+      console.log(
+        `[PowerScript Sandbox Server] Listening on http://0.0.0.0:${listenPort} | mode=${resolveDeploymentMode()} | osSandboxEnforced=${osCaps.enforced} | dbRoot=${dbRootDir}`
+      );
+      resolve(srv);
+    });
+    srv.once('error', (err) => {
+      reject(err);
+    });
   });
 
   server.requestTimeout = 15_000;
@@ -2958,6 +3008,7 @@ async function startServer(): Promise<void> {
   const shutdown = () => {
     defaultWorkerPool.killAllActive();
     cleanupWorkerBundleCache();
+    dbManager.closeAll();
     server.close(() => process.exit(0));
   };
   process.once('SIGINT', shutdown);

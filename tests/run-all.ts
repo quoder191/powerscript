@@ -16,6 +16,7 @@ import { runLexerParserEdgeTests } from './lexer.parser.edge.test.ts';
 import { runVfsUtilsTests } from './vfs.utils.test.ts';
 import { runComponentRenderTests } from './components.render.test.tsx';
 import { runRealtimeDatabaseTests } from './database.realtime.test.ts';
+import { runServerDatabaseTests } from './database.server.test.ts';
 import { runBrutalEdgeCompilerTests } from './brutal.edge.test.ts';
 
 export interface SuiteSummary {
@@ -45,6 +46,7 @@ export async function runAllPowerScriptTests(): Promise<{
     { name: 'Interpreter, Debugger & YourGUI', fn: runInterpreterDebuggerTests },
     { name: 'Core Stdlib & Runtime', fn: runCoreStdlibTests },
     { name: 'Real-Time Database & Storage', fn: runRealtimeDatabaseTests },
+    { name: 'Server Database & Startup Reliability', fn: runServerDatabaseTests },
     { name: 'Brutal Advanced & Edge Stress Tests', fn: runBrutalEdgeCompilerTests },
     { name: 'Native Stdlib Algorithms', fn: runNativeStdlibAlgorithmTests },
     { name: 'Algorithms Deep & Edge Cases', fn: runDeepAlgorithmTests },

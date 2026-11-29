@@ -1,6 +1,6 @@
 {
-  "name": "EasyJS",
-  "description": "EasyJS compiler and playground.",
+  "name": "Power Script",
+  "description": "Write, run, and build apps with Power Script directly in your browser. Fast, lightweight, and easy to learn.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

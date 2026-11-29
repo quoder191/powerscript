@@ -16,6 +16,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ensureSecureDirectory, writeFileAtomic } from './jsonDbStorage.ts';
 
 export const GITHUB_SESSION_COOKIE_NAME = 'ps_gh_sess';
 const GITHUB_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -281,11 +282,11 @@ export class GitHubOAuthStateStore {
     const configured = storageDir || readCleanSecretEnv(process.env.OAUTH_STATE_DIR);
     const targetDir = configured || path.join(os.tmpdir(), 'powerscript-oauth-states');
     try {
-      if (!existsSync(targetDir)) {
-        mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      this.storageDir = ensureSecureDirectory(targetDir);
+    } catch (err) {
+      if (configured) {
+        throw err;
       }
-      this.storageDir = targetDir;
-    } catch {
       this.storageDir = null;
     }
   }
@@ -345,12 +346,11 @@ export class GitHubOAuthStateStore {
 
     // Multi-instance shared storage: atomic write with wx flag
     const stateFile = this.getStateFilePath(nonce);
+    if (this.storageDir && !stateFile) {
+      throw new Error('Failed to resolve OAuth state storage file path.');
+    }
     if (stateFile) {
-      try {
-        writeFileSync(stateFile, JSON.stringify(payloadObj), { flag: 'wx', mode: 0o600 });
-      } catch {
-        // Fall back to memory
-      }
+      writeFileSync(stateFile, JSON.stringify(payloadObj), { flag: 'wx', mode: 0o600 });
     }
     this.activeStates.set(nonce, payloadObj);
     return `${payload}.${sig}`;
@@ -1079,21 +1079,32 @@ export class ServerWorkspaceStore {
   private readonly rootDir: string;
 
   constructor(rootDir?: string) {
-    this.rootDir = path.resolve(rootDir ?? path.join(process.cwd(), '.powerscript-workspaces'));
+    const rawRoot = rootDir ?? path.join(process.cwd(), '.powerscript-workspaces');
+    if (typeof rawRoot !== 'string' || !rawRoot.trim() || rawRoot.includes('\0')) {
+      throw new Error('Workspace root directory path must be a valid non-empty string.');
+    }
+    this.rootDir = path.resolve(rawRoot.trim());
+    if (rootDir !== undefined) {
+      ensureSecureDirectory(this.rootDir);
+    } else if (existsSync(this.rootDir)) {
+      ensureSecureDirectory(this.rootDir);
+    }
+  }
+
+  public initialize(): string {
+    return ensureSecureDirectory(this.rootDir);
   }
 
   private getUserDir(userId: number): string {
     if (!Number.isInteger(userId) || userId <= 0) {
       throw new Error('Invalid authenticated user ID.');
     }
+    ensureSecureDirectory(this.rootDir);
     const dir = path.resolve(this.rootDir, `github_${userId}`);
     if (!dir.startsWith(this.rootDir + path.sep)) {
       throw new Error('SecurityError: Workspace path resolution escaped root.');
     }
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-    }
-    return dir;
+    return ensureSecureDirectory(dir);
   }
 
   private getProjectPath(userId: number, projectId: string): string {
@@ -1112,16 +1123,21 @@ export class ServerWorkspaceStore {
     const userDir = this.getUserDir(userId);
     const out: WorkspaceProjectRecord[] = [];
     for (const file of readdirSync(userDir)) {
-      if (!file.endsWith('.json')) continue;
+      if (!file.endsWith('.json') || file.startsWith('.')) continue;
+      const fullPath = path.join(userDir, file);
+      let parsed: WorkspaceProjectRecord;
       try {
-        const raw = readFileSync(path.join(userDir, file), 'utf8');
-        const parsed = JSON.parse(raw) as WorkspaceProjectRecord;
-        if (parsed && typeof parsed.id === 'string' && typeof parsed.files === 'object') {
-          out.push(parsed);
-        }
-      } catch {
-        // Ignore corrupted workspace file cleanly
+        const raw = readFileSync(fullPath, 'utf8');
+        parsed = JSON.parse(raw) as WorkspaceProjectRecord;
+      } catch (err) {
+        throw new Error(
+          `Corrupted workspace project file '${file}': ${err instanceof Error ? err.message : String(err)}`
+        );
       }
+      if (!parsed || typeof parsed.id !== 'string' || typeof parsed.files !== 'object') {
+        throw new Error(`Invalid workspace project schema in '${file}'.`);
+      }
+      out.push(parsed);
     }
     out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     return out;
@@ -1196,9 +1212,19 @@ export class ServerWorkspaceStore {
     let current: WorkspaceProjectRecord | undefined;
     if (existsSync(targetPath)) {
       try {
-        current = JSON.parse(readFileSync(targetPath, 'utf8')) as WorkspaceProjectRecord;
-      } catch {
-        current = undefined;
+        const raw = readFileSync(targetPath, 'utf8');
+        const parsed = JSON.parse(raw) as WorkspaceProjectRecord;
+        if (!parsed || typeof parsed.id !== 'string' || typeof parsed.files !== 'object') {
+          throw new Error('Invalid workspace file schema.');
+        }
+        current = parsed;
+      } catch (err) {
+        return {
+          ok: false,
+          conflict: false,
+          status: 500,
+          error: `Existing workspace file '${path.basename(targetPath)}' is corrupted (${err instanceof Error ? err.message : String(err)}); refusing to overwrite data.`,
+        };
       }
     }
 
@@ -1245,7 +1271,7 @@ export class ServerWorkspaceStore {
         : undefined,
     };
 
-    writeFileSync(targetPath, JSON.stringify(nextProject), { encoding: 'utf8', mode: 0o600 });
+    writeFileAtomic(targetPath, JSON.stringify(nextProject), 0o600);
     return { ok: true, project: nextProject };
   }
 

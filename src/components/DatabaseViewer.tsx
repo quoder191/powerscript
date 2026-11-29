@@ -46,6 +46,12 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
   const [importJson, setImportJson] = useState('[\n  { "name": "Item 1", "value": 100 }\n]');
   const [importError, setImportError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [dbError, setDbError] = useState<string | null>(null);
+
+  const reportDbError = useCallback((err: unknown, context: string) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    setDbError(`${context}: ${msg}`);
+  }, []);
 
   const showNotice = (msg: string) => {
     setNotice(msg);
@@ -71,10 +77,11 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
         setRecords([]);
         setSchemaInfo(null);
       }
+      setDbError(null);
     } catch (err) {
-      console.error('[DatabaseViewer] Refresh error:', err);
+      reportDbError(err, 'Failed to read database state');
     }
-  }, [db, activeTable]);
+  }, [db, activeTable, reportDbError]);
 
   useEffect(() => {
     refreshMetadata();
@@ -96,11 +103,14 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
       try {
         setRecords(db.all(activeTable));
         setSchemaInfo(db.schema(activeTable));
-      } catch {
+        setDbError(null);
+      } catch (err) {
         setRecords([]);
+        setSchemaInfo(null);
+        reportDbError(err, `Failed to load table '${activeTable}'`);
       }
     }
-  }, [db, activeTable]);
+  }, [db, activeTable, reportDbError]);
 
   // Filtered rows based on search
   const filteredRecords = useMemo(() => {
@@ -181,24 +191,32 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
       refreshMetadata();
       showNotice(`Record #${id} deleted.`);
     } catch (err) {
-      console.error(err);
+      reportDbError(err, `Failed to delete record #${String(id)}`);
     }
   };
 
   const handleClearTable = () => {
     if (!activeTable) return;
     if (window.confirm(`Are you sure you want to clear all rows in '${activeTable}'?`)) {
-      db.clear(activeTable);
-      refreshMetadata();
-      showNotice(`Cleared table '${activeTable}'.`);
+      try {
+        db.clear(activeTable);
+        refreshMetadata();
+        showNotice(`Cleared table '${activeTable}'.`);
+      } catch (err) {
+        reportDbError(err, `Failed to clear table '${activeTable}'`);
+      }
     }
   };
 
   const handleDropTable = (tbl: string) => {
     if (window.confirm(`Permanently drop table '${tbl}' and delete all its records?`)) {
-      db.dropTable(tbl);
-      refreshMetadata();
-      showNotice(`Dropped table '${tbl}'.`);
+      try {
+        db.dropTable(tbl);
+        refreshMetadata();
+        showNotice(`Dropped table '${tbl}'.`);
+      } catch (err) {
+        reportDbError(err, `Failed to drop table '${tbl}'`);
+      }
     }
   };
 
@@ -214,7 +232,7 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
       URL.revokeObjectURL(url);
       showNotice(`Exported '${tbl}' to JSON.`);
     } catch (err) {
-      console.error(err);
+      reportDbError(err, `Failed to export table '${tbl}'`);
     }
   };
 
@@ -230,7 +248,7 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
       URL.revokeObjectURL(url);
       showNotice(`Exported all tables to JSON.`);
     } catch (err) {
-      console.error(err);
+      reportDbError(err, 'Failed to export database');
     }
   };
 
@@ -254,28 +272,30 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
 
   const handleSeedDemoData = () => {
     try {
-      db.seed('customers', [
-        { name: 'Acme Systems', tier: 'enterprise', balance: 4200, country: 'US' },
-        { name: 'Globex Robotics', tier: 'growth', balance: 1850, country: 'UK' },
-        { name: 'Initech Labs', tier: 'standard', balance: 650, country: 'CA' },
-        { name: 'Umbrella Biotech', tier: 'enterprise', balance: 9100, country: 'CH' },
-      ]);
-      db.seed('orders', [
-        { customer_id: 1, amount: 2400, status: 'completed', item: 'Compiler Server Cluster' },
-        { customer_id: 2, amount: 950, status: 'shipped', item: 'Developer Workstation' },
-        { customer_id: 3, amount: 650, status: 'pending', item: 'Code Optimizer License' },
-        { customer_id: 4, amount: 5100, status: 'processing', item: 'Full Sandbox Suite' },
-      ]);
-      db.seed('telemetry', [
-        { sensor: 'cpu_usage', value: 34.2, host: 'worker-01' },
-        { sensor: 'memory_mb', value: 512, host: 'worker-01' },
-        { sensor: 'request_rate', value: 120, host: 'gateway-us' },
-      ]);
+      db.transaction((tx) => {
+        tx.seed('customers', [
+          { name: 'Acme Systems', tier: 'enterprise', balance: 4200, country: 'US' },
+          { name: 'Globex Robotics', tier: 'growth', balance: 1850, country: 'UK' },
+          { name: 'Initech Labs', tier: 'standard', balance: 650, country: 'CA' },
+          { name: 'Umbrella Biotech', tier: 'enterprise', balance: 9100, country: 'CH' },
+        ]);
+        tx.seed('orders', [
+          { customer_id: 1, amount: 2400, status: 'completed', item: 'Compiler Server Cluster' },
+          { customer_id: 2, amount: 950, status: 'shipped', item: 'Developer Workstation' },
+          { customer_id: 3, amount: 650, status: 'pending', item: 'Code Optimizer License' },
+          { customer_id: 4, amount: 5100, status: 'processing', item: 'Full Sandbox Suite' },
+        ]);
+        tx.seed('telemetry', [
+          { sensor: 'cpu_usage', value: 34.2, host: 'worker-01' },
+          { sensor: 'memory_mb', value: 512, host: 'worker-01' },
+          { sensor: 'request_rate', value: 120, host: 'gateway-us' },
+        ]);
+      });
       refreshMetadata();
       setActiveTable('customers');
       showNotice('Demo database tables seeded successfully.');
     } catch (err) {
-      console.error(err);
+      reportDbError(err, 'Failed to seed demo tables');
     }
   };
 
@@ -370,6 +390,26 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
         </div>
       )}
 
+      {dbError && (
+        <div
+          role="alert"
+          className="shrink-0 px-6 py-2 bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-800/80 text-xs font-medium text-red-800 dark:text-red-300 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{dbError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDbError(null)}
+            className="p-0.5 rounded hover:bg-red-100 dark:hover:bg-red-900/60 cursor-pointer"
+            aria-label="Dismiss database error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Main Layout: Left Tables list, Right Active Table Records & Event Ticker */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
         {/* Left Sidebar: Tables List */}
@@ -397,7 +437,12 @@ export function DatabaseViewer({ onOpenSampleCode }: DatabaseViewerProps) {
               </div>
             ) : (
               tables.map((tbl) => {
-                const count = db.count(tbl);
+                let count: number | string = '?';
+                try {
+                  count = db.count(tbl);
+                } catch {
+                  count = '!';
+                }
                 const isSelected = activeTable === tbl;
                 return (
                   <div

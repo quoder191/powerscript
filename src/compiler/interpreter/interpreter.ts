@@ -31,6 +31,8 @@ import {
   createRealtimeDatabase,
   getGlobalRealtimeDb,
   RealTimeDatabase,
+  type DbSubscription,
+  type DbTransactionSession,
   type QueryOptions,
 } from '../stdlib/realtimeDb.ts';
 
@@ -3343,92 +3345,126 @@ export class ASTInterpreter {
 
     // Built-in Real-Time Persistent Database & Live Subscriptions
     const db = this.realtimeDb;
-    def('db', {
-      save: (table: string, rec: Record<string, unknown>) => db.save(String(table), rec),
-      insert: (table: string, rec: Record<string, unknown>) => db.save(String(table), rec),
-      saveMany: (table: string, recs: unknown[]) => db.saveMany(String(table), recs),
-      insertMany: (table: string, recs: unknown[]) => db.saveMany(String(table), recs),
-      all: (table: string) => db.all(String(table)),
-      find: async (table: string, query?: unknown) => {
-        if (typeof query === 'function' || (query && (query as EjsCallable).__isEjsFn)) {
-          const rows = db.all(String(table));
-          const out: Array<Record<string, unknown>> = [];
-          for (const r of rows) {
-            if (this.isTruthy(await this.invokeCallableValue(query, [r], 0))) out.push({ ...r });
-          }
-          return out;
-        }
-        return db.find(String(table), query);
-      },
-      findOne: async (table: string, query?: unknown) => {
-        if (typeof query === 'function' || (query && (query as EjsCallable).__isEjsFn)) {
-          const rows = db.all(String(table));
-          for (const r of rows) {
-            if (this.isTruthy(await this.invokeCallableValue(query, [r], 0))) return { ...r };
-          }
-          return null;
-        }
-        return db.findOne(String(table), query);
-      },
-      findById: (table: string, id: unknown) => db.findById(String(table), id),
-      where: (table: string, field: string, op: string, val: unknown) =>
-        db.where(String(table), String(field), String(op), val),
-      query: (table: string, opts?: QueryOptions) => db.query(String(table), opts),
-      update: (table: string, id: unknown, patch: Record<string, unknown>) =>
-        db.update(String(table), id, patch),
-      updateWhere: (table: string, filter: unknown, patch: Record<string, unknown>) =>
-        db.updateWhere(String(table), filter, patch),
-      upsert: (table: string, query: unknown, record: unknown) =>
-        db.upsert(String(table), query, record),
-      delete: (table: string, id: unknown) => db.delete(String(table), id),
-      remove: (table: string, id: unknown) => db.delete(String(table), id),
-      deleteWhere: (table: string, filter: unknown) => db.deleteWhere(String(table), filter),
-      clear: (table: string) => db.clear(String(table)),
-      truncate: (table: string) => db.clear(String(table)),
-      count: (table: string, filter?: unknown) => db.count(String(table), filter),
-      exists: (table: string, filter?: unknown) => db.exists(String(table), filter),
-      sum: (table: string, field: string, filter?: unknown) =>
-        db.sum(String(table), String(field), filter),
-      avg: (table: string, field: string, filter?: unknown) =>
-        db.avg(String(table), String(field), filter),
-      min: (table: string, field: string, filter?: unknown) =>
-        db.min(String(table), String(field), filter),
-      max: (table: string, field: string, filter?: unknown) =>
-        db.max(String(table), String(field), filter),
-      distinct: (table: string, field: string) => db.distinct(String(table), String(field)),
-      groupBy: (table: string, field: string) => db.groupBy(String(table), String(field)),
-      seed: (table: string, recs: unknown[]) => db.seed(String(table), recs),
-      subscribe: (table: string, callback: unknown) =>
-        db.subscribe(String(table), (ev) => {
-          void this.invokeCallableValue(callback, [ev], 0);
-        }),
-      on: (table: string, callback: unknown) =>
-        db.subscribe(String(table), (ev) => {
-          void this.invokeCallableValue(callback, [ev], 0);
-        }),
-      unsubscribe: (table: string, callback: unknown) =>
-        db.unsubscribe(String(table), callback as (ev: any) => void),
-      off: (table: string, callback: unknown) =>
-        db.unsubscribe(String(table), callback as (ev: any) => void),
-      liveQuery: (table: string, query: unknown, callback: unknown) =>
-        db.liveQuery(String(table), query, (rows) => {
-          void this.invokeCallableValue(callback, [rows], 0);
-        }),
-      transaction: async (action: unknown) => {
-        return db.transaction(async (tx) => {
-          return await this.invokeCallableValue(action, [tx], 0);
+    const subscriptionWrappers = new Map<unknown, DbSubscription>();
+    let subDeliveryChain: Promise<void> = Promise.resolve();
+    const enqueueSubCallback = (fn: unknown, arg: unknown) => {
+      subDeliveryChain = subDeliveryChain
+        .then(async () => {
+          await this.invokeCallableValue(fn, [arg], 0);
+        })
+        .catch((err) => {
+          console.error('[Interpreter DbSubscription Error]', err);
         });
-      },
-      tables: () => db.tables(),
-      listTables: () => db.tables(),
-      dropTable: (table: string) => db.dropTable(String(table)),
-      schema: (table: string) => db.schema(String(table)),
-      describe: (table: string) => db.schema(String(table)),
-      stats: () => db.stats(),
-      export: (table?: string) => db.export(table ? String(table) : undefined),
-      import: (table: string, data: unknown, opts?: { mode?: 'replace' | 'append' }) =>
-        db.import(String(table), data, opts),
-    });
+    };
+
+    const createInterpretedDbApi = (
+      targetDb: DbTransactionSession,
+      rootDb?: RealTimeDatabase
+    ): Record<string, unknown> => {
+      const api: Record<string, unknown> = {
+        save: (table: string, rec: Record<string, unknown>) => targetDb.save(String(table), rec),
+        insert: (table: string, rec: Record<string, unknown>) => targetDb.save(String(table), rec),
+        saveMany: (table: string, recs: unknown[]) => targetDb.saveMany(String(table), recs),
+        insertMany: (table: string, recs: unknown[]) => targetDb.saveMany(String(table), recs),
+        all: (table: string) => targetDb.all(String(table)),
+        find: async (table: string, query?: unknown) => {
+          if (typeof query === 'function' || (query && (query as EjsCallable).__isEjsFn)) {
+            const rows = targetDb.all(String(table));
+            const out: Array<Record<string, unknown>> = [];
+            for (const r of rows) {
+              if (this.isTruthy(await this.invokeCallableValue(query, [r], 0))) out.push({ ...r });
+            }
+            return out;
+          }
+          return targetDb.find(String(table), query);
+        },
+        findOne: async (table: string, query?: unknown) => {
+          if (typeof query === 'function' || (query && (query as EjsCallable).__isEjsFn)) {
+            const rows = targetDb.all(String(table));
+            for (const r of rows) {
+              if (this.isTruthy(await this.invokeCallableValue(query, [r], 0))) return { ...r };
+            }
+            return null;
+          }
+          return targetDb.findOne(String(table), query);
+        },
+        findById: (table: string, id: unknown) => targetDb.findById(String(table), id),
+        where: (table: string, field: string, op: string, val: unknown) =>
+          targetDb.where(String(table), String(field), String(op), val),
+        query: (table: string, opts?: QueryOptions) => targetDb.query(String(table), opts),
+        update: (table: string, id: unknown, patch: Record<string, unknown>) =>
+          targetDb.update(String(table), id, patch),
+        updateWhere: (table: string, filter: unknown, patch: Record<string, unknown>) =>
+          targetDb.updateWhere(String(table), filter, patch),
+        upsert: (table: string, query: unknown, record: unknown) =>
+          targetDb.upsert(String(table), query, record),
+        delete: (table: string, id: unknown) => targetDb.delete(String(table), id),
+        remove: (table: string, id: unknown) => targetDb.delete(String(table), id),
+        deleteWhere: (table: string, filter: unknown) => targetDb.deleteWhere(String(table), filter),
+        clear: (table: string) => targetDb.clear(String(table)),
+        truncate: (table: string) => targetDb.clear(String(table)),
+        count: (table: string, filter?: unknown) => targetDb.count(String(table), filter),
+        exists: (table: string, filter?: unknown) => targetDb.exists(String(table), filter),
+        sum: (table: string, field: string, filter?: unknown) =>
+          targetDb.sum(String(table), String(field), filter),
+        avg: (table: string, field: string, filter?: unknown) =>
+          targetDb.avg(String(table), String(field), filter),
+        min: (table: string, field: string, filter?: unknown) =>
+          targetDb.min(String(table), String(field), filter),
+        max: (table: string, field: string, filter?: unknown) =>
+          targetDb.max(String(table), String(field), filter),
+        distinct: (table: string, field: string) => targetDb.distinct(String(table), String(field)),
+        groupBy: (table: string, field: string) => targetDb.groupBy(String(table), String(field)),
+        seed: (table: string, recs: unknown[]) => targetDb.seed(String(table), recs),
+        createIndex: (table: string, field: string) => targetDb.createIndex(String(table), String(field)),
+        dropIndex: (table: string, field: string) => targetDb.dropIndex(String(table), String(field)),
+        indexes: (table: string) => targetDb.indexes(String(table)),
+        transaction: async (action: unknown) => {
+          const res = await targetDb.transaction(async (tx) => {
+            return await this.invokeCallableValue(action, [createInterpretedDbApi(tx)], 0);
+          });
+          await subDeliveryChain;
+          return res;
+        },
+        tables: () => targetDb.tables(),
+        listTables: () => targetDb.tables(),
+        dropTable: (table: string) => targetDb.dropTable(String(table)),
+        schema: (table: string) => targetDb.schema(String(table)),
+        describe: (table: string) => targetDb.schema(String(table)),
+        stats: () => targetDb.stats(),
+        export: (table?: string) => targetDb.export(table ? String(table) : undefined),
+        import: (table: string, data: unknown, opts?: { mode?: 'replace' | 'append' }) =>
+          targetDb.import(String(table), data, opts),
+      };
+
+      if (rootDb) {
+        const registerSub = (table: string, callback: unknown) => {
+          let wrapped = subscriptionWrappers.get(callback);
+          if (!wrapped) {
+            wrapped = (ev) => {
+              enqueueSubCallback(callback, ev);
+            };
+            subscriptionWrappers.set(callback, wrapped);
+          }
+          return rootDb.subscribe(String(table), wrapped);
+        };
+        const unregisterSub = (table: string, callback: unknown) => {
+          const wrapped = subscriptionWrappers.get(callback) ?? (callback as DbSubscription);
+          rootDb.unsubscribe(String(table), wrapped);
+        };
+        api.subscribe = registerSub;
+        api.on = registerSub;
+        api.unsubscribe = unregisterSub;
+        api.off = unregisterSub;
+        api.liveQuery = (table: string, query: unknown, callback: unknown) =>
+          rootDb.liveQuery(String(table), query, (rows) => {
+            enqueueSubCallback(callback, rows);
+          });
+      }
+      return api;
+    };
+
+    def('db', createInterpretedDbApi(db, db));
 
     def('server', {
       get: (path: string, handler: unknown) => { this.routes.push({ method: 'GET', path: String(path), handler }); return true; },

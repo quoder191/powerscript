@@ -4,6 +4,13 @@ import {
   createRealtimeDatabase,
   getGlobalRealtimeDb,
   evaluateFilter,
+  DatabaseQuotaError,
+  DatabaseCorruptionError,
+  DatabaseStorageError,
+  DatabaseValidationError,
+  DatabaseSecurityError,
+  DatabaseTransactionError,
+  type DatabaseStorage,
   type RealTimeDbEvent,
 } from '../src/compiler/stdlib/realtimeDb.ts';
 import { runEasyJS, runEasyJSAsync, runEasyJSInterpreted } from '../src/compiler/index.ts';
@@ -147,7 +154,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         const orResult = db.find('tasks', {
           $or: [{ priority: 'high' }, { done: false }],
         });
-        // T1 (high, false), T3 (high, true), T4 (medium, false) -> 3
         assertEqual(orResult.length, 3, '$or result count');
 
         const andResult = db.find('tasks', {
@@ -173,7 +179,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
           { name: 'Dave', score: 70, rank: 'C' },
         ]);
 
-        // Sort score desc, limit 2
         const top2 = db.query('scores', {
           sort: 'score desc',
           limit: 2,
@@ -182,7 +187,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         assertEqual(top2[0].name, 'Alice', 'highest score Alice');
         assertEqual(top2[1].name, 'Bob', 'second highest Bob');
 
-        // Offset 1, limit 2
         const paged = db.query('scores', {
           sort: 'score desc',
           offset: 1,
@@ -192,7 +196,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         assertEqual(paged[0].name, 'Bob', 'first in page');
         assertEqual(paged[1].name, 'Carol', 'second in page');
 
-        // Select projection
         const projected = db.query('scores', {
           limit: 1,
           select: ['name', 'score'],
@@ -240,26 +243,21 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         assertEqual(updatedCount, 2, 'updateWhere affected count');
         assertEqual(db.count('orders', { status: 'processing' }), 2, 'new status count');
 
-        // Upsert existing
         const up1 = db.upsert('orders', { status: 'shipped' }, { total: 120 });
         assertEqual(up1.upserted, false, 'upsert existing returned false');
         assertEqual(up1.record.total, 120, 'updated existing record');
 
-        // Upsert non-existing
         const up2 = db.upsert('orders', { status: 'cancelled' }, { total: 0 });
         assertEqual(up2.upserted, true, 'upsert non-existing returned true');
         assertEqual(db.count('orders'), 4, 'total orders count');
 
-        // Delete where
         const deletedCount = db.deleteWhere('orders', { status: 'processing' });
         assertEqual(deletedCount, 2, 'deletedWhere count');
         assertEqual(db.count('orders'), 2, 'count after deleteWhere');
 
-        // Clear
         db.clear('orders');
         assertEqual(db.count('orders'), 0, 'count after clear');
 
-        // Seed
         const seeded = db.seed('orders', [{ status: 'seeded', total: 10 }]);
         assertEqual(seeded, 1, 'seed count when empty');
         const reseed = db.seed('orders', [{ status: 'ignored' }]);
@@ -273,7 +271,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         db.save('accounts', { id: 'A', balance: 500 });
         db.save('accounts', { id: 'B', balance: 200 });
 
-        // Successful transaction
         db.transaction((tx) => {
           tx.update('accounts', 'A', { balance: 400 });
           tx.update('accounts', 'B', { balance: 300 });
@@ -281,7 +278,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         assertEqual(db.findById('accounts', 'A')?.balance, 400, 'A balance committed');
         assertEqual(db.findById('accounts', 'B')?.balance, 300, 'B balance committed');
 
-        // Failing transaction rolls back
         let failed = false;
         try {
           db.transaction((tx) => {
@@ -319,7 +315,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         db.save('messages', { text: 'After unsub' });
         assertEqual(events.length, 3, 'no events after unsub');
 
-        // Live query test
         let latestRows: unknown[] = [];
         const unsubLive = db.liveQuery('notes', { pinned: true }, (rows) => {
           latestRows = rows;
@@ -359,7 +354,6 @@ export async function runRealtimeDatabaseTests(): Promise<TestCaseResult[]> {
         db.dropTable('customers');
         assertEqual(db.tables().includes('customers'), false, 'customers dropped');
 
-        // Import back
         db.import('customers', exported['customers']);
         assertEqual(db.count('customers'), 1, 'imported count');
       },
@@ -397,6 +391,483 @@ print(totalItems, officeSum, length(cheapItems), kitchen.name, newPen.price)
         const interpRes = await runEasyJSInterpreted(src);
         assert(!interpRes.execution?.error, `Interpreter execution error: ${interpRes.execution?.error}`);
         assertEqual(interpRes.execution?.logs[0], '3 7 2 Mug 3', 'Interpreter execution output');
+      },
+    },
+    {
+      name: '[RTDB-14] Error Propagation: Quota exceeded, unavailable storage, circular/non-serializable payloads, & security keys',
+      fn: () => {
+        // 1. MemoryStorage byte quota exceeded propagates DatabaseQuotaError without corrupting existing data
+        const quotaStorage = new MemoryStorage({ maxBytes: 700 });
+        const dbQuota = new RealTimeDatabase({ storage: quotaStorage, namespace: 'quota_test:' });
+        dbQuota.save('notes', { title: 'small' });
+
+        let caughtQuota: unknown = null;
+        try {
+          dbQuota.save('notes', { title: 'x'.repeat(2000) });
+        } catch (err) {
+          caughtQuota = err;
+        }
+        assert(caughtQuota instanceof DatabaseQuotaError, 'Throws DatabaseQuotaError on MemoryStorage cap');
+        assertEqual(dbQuota.count('notes'), 1, 'Previous valid row intact after quota failure');
+
+        // 2. Storage unavailable error propagates DatabaseStorageError
+        const brokenStorage: DatabaseStorage = {
+          getItem() { throw new Error('Disk offline'); },
+          setItem() { throw new Error('Disk offline'); },
+          removeItem() { throw new Error('Disk offline'); },
+          keys() { throw new Error('Disk offline'); },
+        };
+        const dbBroken = new RealTimeDatabase({ storage: brokenStorage, namespace: 'broken:' });
+        let caughtStorageErr = false;
+        try {
+          dbBroken.save('items', { name: 'a' });
+        } catch (err) {
+          caughtStorageErr = err instanceof DatabaseStorageError;
+        }
+        assert(caughtStorageErr, 'Throws DatabaseStorageError instead of swallowing');
+
+        // 3. Circular reference, function, symbol, BigInt rejected cleanly
+        const dbValid = createRealtimeDatabase({ ephemeral: true });
+        const circular: Record<string, unknown> = { name: 'loop' };
+        circular.self = circular;
+        let caughtCircular = false;
+        try {
+          dbValid.save('items', circular);
+        } catch (err) {
+          caughtCircular = err instanceof DatabaseValidationError;
+        }
+        assert(caughtCircular, 'Rejects circular object with DatabaseValidationError');
+
+        let caughtFn = false;
+        try {
+          dbValid.save('items', { handler: () => 42 });
+        } catch (err) {
+          caughtFn = err instanceof DatabaseValidationError;
+        }
+        assert(caughtFn, 'Rejects non-serializable function value');
+
+        // 4. Path traversal & prototype pollution table names rejected
+        let caughtSec = false;
+        try {
+          dbValid.save('../evil', { a: 1 });
+        } catch (err) {
+          caughtSec = err instanceof DatabaseSecurityError || err instanceof DatabaseValidationError;
+        }
+        assert(caughtSec, 'Rejects traversal table name');
+      },
+    },
+    {
+      name: '[RTDB-15] Corrupted Data Detection: Malformed table, manifest, index, or metadata throws without overwriting',
+      fn: () => {
+        const storage = new MemoryStorage();
+        const ns = 'corrupt_ns:';
+        const db = new RealTimeDatabase({ storage, namespace: ns });
+        db.save('users', { name: 'Alice', role: 'admin' });
+
+        // Corrupt the table JSON directly in storage and instantiate a fresh DB (simulating reload)
+        const tableKey = `${ns}table:users`;
+        const corruptRaw = '{not valid json!![';
+        storage.setItem(tableKey, corruptRaw);
+
+        const reloaded = new RealTimeDatabase({ storage, namespace: ns });
+        let readCorrupt = false;
+        try {
+          reloaded.all('users');
+        } catch (err) {
+          readCorrupt = err instanceof DatabaseCorruptionError;
+        }
+        assert(readCorrupt, 'all() throws DatabaseCorruptionError on invalid JSON');
+
+        // Attempting to save into corrupted table must ALSO refuse rather than silently overwriting!
+        let writeCorrupt = false;
+        try {
+          reloaded.save('users', { name: 'OverwriteAttempt' });
+        } catch (err) {
+          writeCorrupt = err instanceof DatabaseCorruptionError;
+        }
+        assert(writeCorrupt, 'save() throws DatabaseCorruptionError instead of overwriting corrupted data');
+        assertEqual(storage.getItem(tableKey), corruptRaw, 'Corrupted storage payload preserved untouched');
+
+        // Corrupt __tables__ manifest on another instance
+        const storage2 = new MemoryStorage();
+        storage2.setItem(`${ns}__tables__`, '{"not":"an array"}');
+        const dbManifestCorrupt = new RealTimeDatabase({ storage: storage2, namespace: ns });
+        let manifestErr = false;
+        try {
+          dbManifestCorrupt.tables();
+        } catch (err) {
+          manifestErr = err instanceof DatabaseCorruptionError;
+        }
+        assert(manifestErr, 'tables() throws DatabaseCorruptionError on invalid manifest structure');
+      },
+    },
+    {
+      name: '[RTDB-16] Partial Storage Write Rollback: Failed multi-key non-tx persistence leaves storage consistent',
+      fn: () => {
+        const backing = new Map<string, string>();
+        let failOnMetaWrite = false;
+        const flakyStorage: DatabaseStorage = {
+          getItem: (k) => backing.get(k) ?? null,
+          setItem: (k, v) => {
+            if (failOnMetaWrite && k.includes(':meta:')) {
+              throw new DatabaseQuotaError('Simulated quota failure during metadata write');
+            }
+            backing.set(k, v);
+          },
+          removeItem: (k) => { backing.delete(k); },
+          keys: () => Array.from(backing.keys()),
+        };
+
+        const db = new RealTimeDatabase({ storage: flakyStorage, namespace: 'flaky:' });
+        db.save('items', { name: 'Initial' });
+
+        failOnMetaWrite = true;
+        let failed = false;
+        try {
+          db.save('items', { name: 'ShouldRollBack' });
+        } catch (err) {
+          failed = err instanceof DatabaseQuotaError;
+        }
+        assert(failed, 'Quota failure during metadata write propagated');
+        failOnMetaWrite = false;
+
+        // Re-read both from live DB and fresh DB instance: second record must NOT have persisted
+        assertEqual(db.count('items'), 1, 'In-memory cache remained at 1 record');
+        const reloaded = new RealTimeDatabase({ storage: flakyStorage, namespace: 'flaky:' });
+        assertEqual(reloaded.count('items'), 1, 'Storage table rolled back to 1 record');
+        assertEqual(reloaded.all('items')[0].name, 'Initial', 'Original record preserved');
+      },
+    },
+    {
+      name: '[RTDB-17] Complete Transaction Rollback: Records, new tables, metadata, stats & secondary indexes',
+      fn: () => {
+        const storage = new MemoryStorage();
+        const db = new RealTimeDatabase({ storage, namespace: 'full_rb:' });
+        db.save('accounts', { id: 'A', balance: 100, tier: 'gold' });
+        db.createIndex('accounts', 'tier');
+        const beforeStats = db.stats();
+        const beforeSchema = db.schema('accounts');
+
+        let failed = false;
+        try {
+          db.transaction((tx) => {
+            tx.update('accounts', 'A', { balance: 999, tier: 'platinum' });
+            tx.createIndex('accounts', 'balance');
+            tx.save('audit_log', { action: 'transfer', delta: 899 }); // Brand-new table inside tx
+            assertEqual(tx.tables().includes('audit_log'), true, 'New table visible inside active tx');
+            assertEqual(tx.find('accounts', { tier: 'platinum' }).length, 1, 'Updated index visible inside tx');
+            throw new Error('Abort entire transaction');
+          });
+        } catch {
+          failed = true;
+        }
+
+        assert(failed, 'Transaction aborted');
+        assertEqual(db.findById('accounts', 'A')?.balance, 100, 'Record balance restored');
+        assertEqual(db.find('accounts', { tier: 'gold' }).length, 1, 'Gold secondary index restored');
+        assertEqual(db.find('accounts', { tier: 'platinum' }).length, 0, 'Platinum secondary index removed');
+        assertEqual(db.indexes('accounts').join(','), 'tier', 'Extra index created inside tx rolled back');
+        assertEqual(db.tables().includes('audit_log'), false, 'Newly created table removed from tables()');
+        assertEqual(storage.keys().some((k) => k.includes('audit_log')), false, 'Newly created table keys absent in storage');
+        assertEqual(db.stats().totalTables, beforeStats.totalTables, 'Stats totalTables restored');
+        assertEqual(db.stats().totalRows, beforeStats.totalRows, 'Stats totalRows restored');
+        assertEqual(db.schema('accounts').updatedAt, beforeSchema.updatedAt, 'Metadata updatedAt restored');
+      },
+    },
+    {
+      name: '[RTDB-18] Deferred Commit Notifications: Zero events before commit or on rollback; exact events after commit',
+      fn: () => {
+        const db = createRealtimeDatabase({ ephemeral: true });
+        const events: RealTimeDbEvent[] = [];
+        const liveSnapshots: number[] = [];
+
+        db.subscribe('ledger', (e) => events.push(e));
+        db.liveQuery('ledger', undefined, (rows) => liveSnapshots.push(rows.length));
+        assertEqual(liveSnapshots.length, 1, 'Initial liveQuery snapshot fired');
+
+        // 1. Failed tx emits zero events
+        try {
+          db.transaction((tx) => {
+            tx.save('ledger', { entry: 'uncommitted-1' });
+            assertEqual(events.length, 0, 'Zero events while uncommitted inside tx');
+            throw new Error('Rollback before commit');
+          });
+        } catch {
+          // expected
+        }
+        assertEqual(events.length, 0, 'Zero events emitted after rollback');
+        assertEqual(liveSnapshots.length, 1, 'LiveQuery snapshot count unchanged after rollback');
+
+        // 2. Successful tx emits events ONLY after commit returns
+        db.transaction((tx) => {
+          tx.save('ledger', { entry: 'committed-1' });
+          tx.save('ledger', { entry: 'committed-2' });
+          assertEqual(events.length, 0, 'Zero events during active transaction before commit');
+        });
+        assertEqual(events.length, 2, 'Both events delivered after successful commit');
+        assertEqual(events[0].record?.entry, 'committed-1', 'Event 1 order preserved');
+        assertEqual(events[1].record?.entry, 'committed-2', 'Event 2 order preserved');
+        assertEqual(liveSnapshots[liveSnapshots.length - 1], 2, 'LiveQuery reflects 2 committed rows');
+      },
+    },
+    {
+      name: '[RTDB-19] Storage Commit Failure Rollback: Mid-commit storage failure restores pre-commit state cleanly',
+      fn: () => {
+        const backing = new Map<string, string>();
+        let writeCounter = 0;
+        let failAtWriteNumber = -1;
+        const storage: DatabaseStorage = {
+          getItem: (k) => backing.get(k) ?? null,
+          setItem: (k, v) => {
+            writeCounter += 1;
+            if (failAtWriteNumber > 0 && writeCounter === failAtWriteNumber) {
+              throw new DatabaseStorageError('Disk I/O error mid-commit', 'STORAGE_WRITE_FAILED');
+            }
+            backing.set(k, v);
+          },
+          removeItem: (k) => { backing.delete(k); },
+          keys: () => Array.from(backing.keys()),
+        };
+
+        const db = new RealTimeDatabase({ storage, namespace: 'midfail:' });
+        db.save('wallets', { id: 'W1', amount: 100 });
+        const events: RealTimeDbEvent[] = [];
+        db.subscribe('*', (e) => events.push(e));
+
+        writeCounter = 0;
+        failAtWriteNumber = 2; // Fail after first key in commit succeeds!
+        let threw = false;
+        try {
+          db.transaction((tx) => {
+            tx.update('wallets', 'W1', { amount: 500 });
+            tx.save('receipts', { ref: 'R1', amount: 400 });
+          });
+        } catch (err) {
+          threw = err instanceof DatabaseStorageError;
+        }
+        assert(threw, 'Commit I/O error propagated');
+        failAtWriteNumber = -1;
+
+        assertEqual(events.length, 0, 'No notifications emitted on failed commit');
+        assertEqual(db.findById('wallets', 'W1')?.amount, 100, 'W1 rolled back cleanly');
+        assertEqual(db.tables().includes('receipts'), false, 'Receipts table rolled back cleanly');
+
+        const reloaded = new RealTimeDatabase({ storage, namespace: 'midfail:' });
+        assertEqual(reloaded.findById('wallets', 'W1')?.amount, 100, 'Storage W1 intact after reload');
+        assertEqual(reloaded.tables().includes('receipts'), false, 'Storage receipts absent after reload');
+      },
+    },
+    {
+      name: '[RTDB-20] Concurrent Async Transaction Isolation: Async mutex serializes overlapping transactions safely',
+      fn: async () => {
+        const db = createRealtimeDatabase({ ephemeral: true });
+        db.save('counter', { id: 'c1', value: 0 });
+
+        const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        const executionOrder: string[] = [];
+
+        const p1 = db.transaction(async (tx) => {
+          executionOrder.push('tx1:start');
+          const cur = Number(tx.findById('counter', 'c1')?.value ?? 0);
+          await delay(25);
+          tx.update('counter', 'c1', { value: cur + 10 });
+          executionOrder.push('tx1:end');
+          return cur + 10;
+        });
+
+        const p2 = db.transaction(async (tx) => {
+          executionOrder.push('tx2:start');
+          const cur = Number(tx.findById('counter', 'c1')?.value ?? 0);
+          await delay(5);
+          tx.update('counter', 'c1', { value: cur + 5 });
+          executionOrder.push('tx2:end');
+          return cur + 5;
+        });
+
+        // Third concurrent tx fails: must NOT rollback tx1 or tx2!
+        const p3 = db.transaction(async (tx) => {
+          executionOrder.push('tx3:start');
+          tx.update('counter', 'c1', { value: -999 });
+          await delay(5);
+          throw new Error('tx3 failed intentionally');
+        }).catch(() => 'rolled_back');
+
+        const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+        assertEqual(r1, 10, 'tx1 computed 0 + 10');
+        assertEqual(r2, 15, 'tx2 observed committed tx1 value and computed 10 + 5');
+        assertEqual(r3, 'rolled_back', 'tx3 caught rejection');
+        assertEqual(db.findById('counter', 'c1')?.value, 15, 'Final value preserved after serialized commits & tx3 rollback');
+        assertEqual(
+          executionOrder.slice(0, 4).join(','),
+          'tx1:start,tx1:end,tx2:start,tx2:end',
+          'Transactions strictly serialized without interleaving'
+        );
+      },
+    },
+    {
+      name: '[RTDB-21] Nested Transactions & Savepoints: Inner rollback preserves outer state; outer rollback undoes inner commit',
+      fn: () => {
+        const db = createRealtimeDatabase({ ephemeral: true });
+        const events: RealTimeDbEvent[] = [];
+        db.subscribe('docs', (e) => events.push(e));
+        db.save('docs', { id: 'd0', title: 'initial' });
+        events.length = 0;
+
+        // Case A: Inner fails, outer catches and succeeds -> only outer writes commit & notify
+        db.transaction((outerTx) => {
+          outerTx.save('docs', { id: 'd1', title: 'outer-before' });
+          try {
+            outerTx.transaction((innerTx) => {
+              innerTx.save('docs', { id: 'd2', title: 'inner-should-undo' });
+              innerTx.update('docs', 'd0', { title: 'inner-mutated' });
+              throw new Error('inner savepoint fail');
+            });
+          } catch {
+            // recover in outer tx
+          }
+          assertEqual(outerTx.findById('docs', 'd2'), null, 'Inner save undone immediately on savepoint rollback');
+          assertEqual(outerTx.findById('docs', 'd0')?.title, 'initial', 'Outer mutation reverted cleanly');
+          outerTx.save('docs', { id: 'd3', title: 'outer-after' });
+          assertEqual(events.length, 0, 'Still zero notifications until outermost commit');
+        });
+        assertEqual(db.count('docs'), 3, 'd0, d1, d3 committed');
+        assertEqual(db.findById('docs', 'd2'), null, 'd2 absent after commit');
+        assertEqual(events.length, 2, 'Two outer events emitted on commit');
+
+        // Case B: Inner commits, outer fails -> inner commit ALSO rolled back!
+        events.length = 0;
+        try {
+          db.transaction((outerTx) => {
+            outerTx.transaction((innerTx) => {
+              innerTx.save('docs', { id: 'd4', title: 'inner-committed-then-outer-abort' });
+            });
+            assertEqual(outerTx.findById('docs', 'd4')?.title, 'inner-committed-then-outer-abort', 'Inner visible in outer');
+            throw new Error('outer aborts everything');
+          });
+        } catch {
+          // expected
+        }
+        assertEqual(db.findById('docs', 'd4'), null, 'Inner savepoint undone when outer aborted');
+        assertEqual(events.length, 0, 'Zero events emitted when outer aborted');
+      },
+    },
+    {
+      name: '[RTDB-22] Async Safety: Async rejection rolls back & stale post-settlement tx handle throws DatabaseTransactionError',
+      fn: async () => {
+        const db = createRealtimeDatabase({ ephemeral: true });
+        db.save('jobs', { id: 'j1', status: 'queued' });
+
+        let capturedStaleHandle: { save: (t: string, r: Record<string, unknown>) => unknown } | null = null;
+        let asyncFailed = false;
+        try {
+          await db.transaction(async (tx) => {
+            capturedStaleHandle = tx;
+            tx.update('jobs', 'j1', { status: 'running' });
+            await Promise.resolve();
+            throw new Error('async failure');
+          });
+        } catch {
+          asyncFailed = true;
+        }
+        assert(asyncFailed, 'Async tx rejection propagated');
+        assertEqual(db.findById('jobs', 'j1')?.status, 'queued', 'Async rollback restored status');
+
+        const staleRef1 = capturedStaleHandle as { save: (t: string, r: Record<string, unknown>) => unknown } | null;
+        assert(staleRef1 !== null, 'Captured transaction handle before async rejection');
+        let staleErr = false;
+        try {
+          staleRef1!.save('jobs', { id: 'j2', status: 'rogue' });
+        } catch (err) {
+          staleErr = err instanceof DatabaseTransactionError;
+        }
+        assert(staleErr, 'Using tx handle after async rollback throws DatabaseTransactionError');
+
+        // Also test using stale handle after successful commit
+        let committedHandle: { save: (t: string, r: Record<string, unknown>) => unknown } | null = null;
+        await db.transaction(async (tx) => {
+          committedHandle = tx;
+          await Promise.resolve();
+          tx.update('jobs', 'j1', { status: 'done' });
+        });
+        const staleRef2 = committedHandle as { save: (t: string, r: Record<string, unknown>) => unknown } | null;
+        assert(staleRef2 !== null, 'Captured committed transaction handle');
+        let staleAfterCommit = false;
+        try {
+          staleRef2!.save('jobs', { id: 'j3', status: 'dangling' });
+        } catch (err) {
+          staleAfterCommit = err instanceof DatabaseTransactionError;
+        }
+        assert(staleAfterCommit, 'Using tx handle after async commit throws DatabaseTransactionError');
+        assertEqual(db.count('jobs'), 1, 'Dangling write did not mutate table');
+      },
+    },
+    {
+      name: '[RTDB-23] Primary & Secondary Indexes: createIndex, dropIndex, accelerated lookup & restart reload',
+      fn: () => {
+        const storage = new MemoryStorage();
+        const db1 = new RealTimeDatabase({ storage, namespace: 'idx_ns:' });
+        db1.saveMany('users', [
+          { id: 'u1', email: 'a@example.com', role: 'admin' },
+          { id: 'u2', email: 'b@example.com', role: 'user' },
+          { id: 'u3', email: 'c@example.com', role: 'admin' },
+        ]);
+        const idxList = db1.createIndex('users', 'role');
+        assertEqual(idxList.includes('role'), true, 'createIndex registered role');
+
+        // Reload in new instance over same storage
+        const db2 = new RealTimeDatabase({ storage, namespace: 'idx_ns:' });
+        assertEqual(db2.indexes('users').includes('role'), true, 'Secondary index persisted across restart');
+        assertEqual(db2.find('users', { role: 'admin' }).length, 2, 'Indexed query matches both admins');
+        assertEqual(db2.findById('users', 'u2')?.email, 'b@example.com', 'Primary index lookup matches u2');
+
+        assertEqual(db2.dropIndex('users', 'role'), true, 'dropIndex returns true');
+        assertEqual(db2.indexes('users').length, 0, 'Indexes empty after dropIndex');
+      },
+    },
+    {
+      name: '[RTDB-24] PowerScript Dual Parity: Transactions, nested tx rollback & deferred events in compiled JS & Interpreter',
+      fn: async () => {
+        const src = `
+db.clear("bank")
+db.save("bank", { id: "A", bal: 100 })
+db.save("bank", { id: "B", bal: 50 })
+
+evCount = 0
+db.subscribe("bank", (ev) => {
+    evCount = evCount + 1
+})
+
+try:
+    db.transaction((tx) => {
+        tx.update("bank", "A", { bal: 25 })
+        tx.save("audit", { note: "bad" })
+        throw "abort_tx"
+    })
+catch err:
+    caught = true
+
+afterRollbackBal = db.findById("bank", "A").bal
+auditExists = db.tables().indexOf("audit") != -1
+evAfterRollback = evCount
+
+db.transaction((tx) => {
+    tx.update("bank", "A", { bal: 70 })
+    tx.update("bank", "B", { bal: 80 })
+})
+
+print(afterRollbackBal, auditExists, evAfterRollback, db.findById("bank", "A").bal, db.findById("bank", "B").bal, evCount)
+`;
+        const syncRes = runEasyJS(src, { ephemeral: true });
+        assert(!syncRes.execution?.error, `Sync JS error: ${syncRes.execution?.error}`);
+        assertEqual(syncRes.execution?.logs[0], '100 false 0 70 80 2', 'Compiled Sync JS tx & rollback');
+
+        const asyncRes = await runEasyJSAsync(src, { ephemeral: true });
+        assert(!asyncRes.execution?.error, `Async JS error: ${asyncRes.execution?.error}`);
+        assertEqual(asyncRes.execution?.logs[0], '100 false 0 70 80 2', 'Compiled Async JS tx & rollback');
+
+        const interpRes = await runEasyJSInterpreted(src);
+        assert(!interpRes.execution?.error, `Interpreter error: ${interpRes.execution?.error}`);
+        assertEqual(interpRes.execution?.logs[0], '100 false 0 70 80 2', 'Interpreter tx & rollback');
       },
     },
   ];
