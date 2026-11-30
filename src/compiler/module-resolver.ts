@@ -133,6 +133,7 @@ const BUILTIN_STDLIB_KEYS = new Set([
   'stdlib/json',
   'stdlib/regex',
   'stdlib/crypto',
+  'stdlib/auth',
   'stdlib/datetime',
   'stdlib/db',
   'stdlib/server',

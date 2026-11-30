@@ -25,6 +25,7 @@ import {
 } from './security-policy.ts';
 import { resolveRelativeVirtualPath } from './module-fs.ts';
 import { resolveNativeStdlib } from './stdlib/native/index.ts';
+import { PrivateRealmsAnalyzer } from './private-realms.ts';
 
 const MAX_CAPABILITY_DEPTH = 200;
 const MAX_CAPABILITY_NODES = 25000;
@@ -191,6 +192,7 @@ export class CapabilitySecurityManager {
       'stdlib/json', 'json',
       'stdlib/regex', 'regex',
       'stdlib/crypto', 'crypto',
+      'stdlib/auth', 'auth',
       'stdlib/datetime', 'datetime',
       'stdlib/db', 'db',
       'stdlib/server', 'server',
@@ -231,6 +233,14 @@ export class CapabilitySecurityManager {
         }
         this.visitStatements(program.body);
         this.popScope();
+
+        const pprResult = new PrivateRealmsAnalyzer().analyze(program);
+        for (const diag of pprResult.diagnostics) {
+          this.diagnostics.push(diag);
+        }
+        if (!pprResult.analysisComplete) {
+          this.analysisComplete = false;
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -353,6 +363,9 @@ export class CapabilitySecurityManager {
       case 'TraitDeclaration':
         this.declare(stmt.name);
         break;
+      case 'PrivateRealmDeclaration':
+        this.declare(stmt.name);
+        break;
       case 'ImportStatement':
         if (stmt.defaultImport) this.declare(stmt.defaultImport);
         if (stmt.namespaceImport) this.declare(stmt.namespaceImport);
@@ -469,6 +482,11 @@ export class CapabilitySecurityManager {
         break;
 
       case 'ScopeStatement':
+        this.visitBlock(stmt.body);
+        break;
+
+      case 'PrivateRealmDeclaration':
+        this.declare(stmt.name);
         this.visitBlock(stmt.body);
         break;
 

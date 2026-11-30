@@ -483,4 +483,41 @@ export fn pascalsTriangle(numRows: int) -> array {
   }
   return tri
 }
+
+fn allCombosRec(n: int, k: int, startCursor: int, current: array, acc: array) -> void {
+  if k == 0 {
+    if len(current) > 0 {
+      var copy = []
+      var idx = 0
+      var sz = len(current)
+      while idx < sz {
+        copy.push(current[idx])
+        idx += 1
+      }
+      acc.push(copy)
+    }
+    return
+  }
+  var endCursor = n - k + 2
+  var i = startCursor
+  while i < endCursor {
+    current.push(i)
+    allCombosRec(n, k - 1, i + 1, current, acc)
+    current.pop()
+    i += 1
+  }
+}
+
+// Generates all unique combinations of size k out of numbers 1 to n via backtracking.
+export fn allCombinationsOfSizeK(n: int, k: int) -> array {
+  var total = floor(n)
+  var size = floor(k)
+  if size < 0 or total < 0 or size > total {
+    return []
+  }
+  var acc = []
+  var cur = []
+  allCombosRec(total, size, 1, cur, acc)
+  return acc
+}
 `;

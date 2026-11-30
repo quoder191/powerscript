@@ -1019,6 +1019,11 @@ export {
   DEFAULT_GLOBAL_ACCESS_POLICY,
   DEFAULT_TYPE_SAFETY_POLICY,
   DEFAULT_BLOCKED_HEADERS,
+  PrivateRealmsAnalyzer,
+  ALL_PPR_CAPABILITIES,
+  PPR_CAPABILITY_SET,
+  PPR_ISOLATION_GUARANTEES,
+  createWorkerRealmBridge,
 } from './security-index.ts';
 
 export type {
@@ -1038,5 +1043,8 @@ export type {
   PartialCompilerSecurityPolicy,
   FetchValidationResult,
   CapabilitySecurityResult,
+  PprCapability,
+  PprAnalysisResult,
+  WorkerRealmBridge,
 } from './security-index.ts';
   

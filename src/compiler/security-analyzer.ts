@@ -469,6 +469,10 @@ export class SecurityAnalyzer {
                 this.analyzeBlock(statement.body);
                 break;
 
+            case "PrivateRealmDeclaration":
+                this.analyzeBlock(statement.body);
+                break;
+
             case "ExpressionStatement":
                 this.analyzeExpression(statement.expression);
                 break;

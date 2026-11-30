@@ -40,5 +40,7 @@ export const STACK_LIBRARY_SOURCE = `
     lifo: (init = []) => new Stack(init),
     fifo: (init = []) => new Queue(init),
     set: (init = []) => new Set(init),
+    linkedlist: (init = []) => new LinkedList(init),
+    linkedList: (init = []) => new LinkedList(init),
   });
 `;

@@ -35,6 +35,7 @@ export type StatementNode =
   | MultiVarDeclarationNode
   | FunctionDeclarationNode
   | ClassDeclarationNode
+  | PrivateRealmDeclarationNode
   | StructDeclarationNode
   | EnumDeclarationNode
   | TraitDeclarationNode
@@ -72,6 +73,8 @@ export interface VarDeclarationNode extends SourcePosition {
   typeAnnotation?: TypeAnnotationNode;
   initializer?: ExpressionNode;
   isExported?: boolean;
+  isSecret?: boolean;
+  realmName?: string;
 }
 
 export interface MultiVarDeclarationNode extends SourcePosition {
@@ -127,6 +130,7 @@ export interface ClassFieldNode extends SourcePosition {
   kind: 'ClassField';
   visibility: Visibility;
   isStatic: boolean;
+  isSecret?: boolean;
   name: string;
   typeAnnotation?: TypeAnnotationNode;
   initializer?: ExpressionNode;
@@ -142,6 +146,7 @@ export interface ClassMethodNode extends SourcePosition {
   params: ParamNode[];
   returnType?: TypeAnnotationNode;
   body: BlockStatementNode;
+  requiredCapabilities?: string[];
 }
 
 export interface ClassDeclarationNode extends SourcePosition {
@@ -152,6 +157,17 @@ export interface ClassDeclarationNode extends SourcePosition {
   traits: string[];
   fields: ClassFieldNode[];
   methods: ClassMethodNode[];
+  isExported?: boolean;
+  isSecretClass?: boolean;
+  realmName?: string;
+}
+
+export interface PrivateRealmDeclarationNode extends SourcePosition {
+  kind: 'PrivateRealmDeclaration';
+  name: string;
+  capabilities?: string[];
+  allowedOrigins?: string[];
+  body: BlockStatementNode;
   isExported?: boolean;
 }
 
@@ -393,6 +409,7 @@ export interface MapEntryNode {
 export interface MapLiteralNode extends SourcePosition {
   kind: 'MapLiteral';
   entries: MapEntryNode[];
+  isNamedArgs?: boolean;
 }
 
 export interface BinaryExpressionNode extends SourcePosition {

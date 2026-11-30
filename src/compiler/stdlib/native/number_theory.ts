@@ -583,4 +583,124 @@ export fn zellerWeekday(year: int, month: int, day: int, isJulian: bool = false)
   }
   return (h + 6) % 7
 }
+
+// Juggler Sequence: a_{k+1} = floor(sqrt(a_k)) if even, floor(sqrt(a_k^3)) if odd. Returns nth term.
+export fn jugglerSequence(start: int, n: int) -> int {
+  var k = floor(start)
+  if k < 0 {
+    throw "ValueError: jugglerSequence start must be non-negative"
+  }
+  var i = 0
+  while i < n {
+    if k % 2 == 0 {
+      k = floor(sqrt(k))
+    } else {
+      k = floor(pow(k, 1.5))
+    }
+    i += 1
+  }
+  return k
+}
+
+// Generates the first 'count' terms of the Juggler sequence starting at 'start'.
+export fn jugglerSequenceTerms(start: int, count: int) -> array {
+  var out = []
+  var k = floor(start)
+  if k < 0 or count < 0 {
+    throw "ValueError: jugglerSequenceTerms invalid bounds"
+  }
+  var i = 0
+  while i < count {
+    out.push(k)
+    if k % 2 == 0 {
+      k = floor(sqrt(k))
+    } else {
+      k = floor(pow(k, 1.5))
+    }
+    i += 1
+  }
+  return out
+}
+
+// Checks if n is a pronic (oblong) number: n = k * (k + 1).
+export fn isPronicNumber(n: int) -> bool {
+  var v = floor(n)
+  if v < 0 or v != n {
+    return false
+  }
+  if v == 0 {
+    return true
+  }
+  var root = floor(sqrt(v))
+  return root * (root + 1) == v
+}
+
+export fn pronicNumber(n: int) -> bool {
+  return isPronicNumber(n)
+}
+
+// Checks if an integer is a perfect cube.
+export fn isPerfectCube(n: int) -> bool {
+  var v = floor(n)
+  if v != n {
+    return false
+  }
+  if v == 0 {
+    return true
+  }
+  var sign = v < 0 ? -1 : 1
+  var absVal = v < 0 ? -v : v
+  var root = round(pow(absVal, 1 / 3))
+  return root * root * root == absVal
+}
+
+export fn perfectCube(n: int) -> bool {
+  return isPerfectCube(n)
+}
+
+// Returns the sign of a number: 1 for positive, 0 for zero, -1 for negative.
+export fn signum(num: number) -> int {
+  if num == 0 {
+    return 0
+  }
+  if num > 0 {
+    return 1
+  }
+  return -1
+}
+
+// Calculates nth hexagonal number: h_n = n * (2n - 1).
+export fn nthHexagonalNumber(n: int) -> int {
+  var v = floor(n)
+  return v * (2 * v - 1)
+}
+
+// Generates the first n hexagonal numbers.
+export fn hexagonalNumbers(n: int) -> array {
+  var count = floor(n)
+  if count < 0 {
+    throw "ValueError: hexagonalNumbers count must be non-negative"
+  }
+  var out = []
+  var i = 1
+  while i <= count {
+    out.push(i * (2 * i - 1))
+    i += 1
+  }
+  return out
+}
+
+// Checks if an integer x is a hexagonal number: (1 + sqrt(1 + 8x)) / 4 is integer.
+export fn isHexagonalNumber(n: int) -> bool {
+  var v = floor(n)
+  if v <= 0 or v != n {
+    return false
+  }
+  var disc = 1 + 8 * v
+  var r = floor(sqrt(disc))
+  if r * r != disc {
+    return false
+  }
+  return (1 + r) % 4 == 0
+}
 `;

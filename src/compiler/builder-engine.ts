@@ -82,15 +82,22 @@ export function buildLexicallyIsolatedInvocation(
 
   const execBody = `
     "use strict";
-    ${options.code}
-    if (typeof __ejs !== "undefined" && __ejs.yourgui && typeof __ejs.yourgui.flush === "function") {
-      __ejs.yourgui.flush();
+    try {
+      ${options.code}
+      if (typeof __ejs !== "undefined" && __ejs.yourgui && typeof __ejs.yourgui.flush === "function") {
+        __ejs.yourgui.flush();
+      }
+      return typeof __ejs !== "undefined" ? {
+        pointerEvents: __ejs.pointerEvents,
+        visualOutputs: __ejs.visualOutputs || [],
+        registeredRoutes: (__ejs.registeredRoutes || []).map(r => ({ method: r.method, path: r.path }))
+      } : { pointerEvents: [], visualOutputs: [], registeredRoutes: [] };
+    } catch (__ppr_err) {
+      if (typeof __ejs !== "undefined" && __ejs.__ppr && typeof __ejs.__ppr.scrubError === "function") {
+        throw __ejs.__ppr.scrubError(__ppr_err);
+      }
+      throw __ppr_err;
     }
-    return typeof __ejs !== "undefined" ? {
-      pointerEvents: __ejs.pointerEvents,
-      visualOutputs: __ejs.visualOutputs || [],
-      registeredRoutes: (__ejs.registeredRoutes || []).map(r => ({ method: r.method, path: r.path }))
-    } : { pointerEvents: [], visualOutputs: [], registeredRoutes: [] };
   `;
 
   const bodyBlock =
@@ -106,6 +113,7 @@ export function buildLexicallyIsolatedInvocation(
     Function,
     fetch,
     __ejs_fetch,
+    __ejs_authorized_fetch,
     __ejs_Proxy,
     __ejs_stdin,
     __ejs_io,
@@ -127,6 +135,7 @@ export function buildLexicallyIsolatedInvocation(
     __env.Function,
     __env.fetch,
     __env.__ejs_fetch,
+    __env.__ejs_authorized_fetch,
     __env.__ejs_Proxy,
     __env.__ejs_stdin,
     __env.__ejs_io,
@@ -533,6 +542,44 @@ export function buildBrowserSandboxDocument(
           Function: __blockedCtor,
           fetch: guardedFetch,
           __ejs_fetch: guardedFetch,
+          __ejs_authorized_fetch: async (rawUrl, opts, authHeaderValue) => {
+            const parsed = new URL(String(rawUrl ?? ''));
+            if (!NET_POLICY.allowedProtocols.includes(parsed.protocol)) {
+              throw new Error('SecurityError: Blocked fetch protocol ' + parsed.protocol);
+            }
+            if (NET_POLICY.blockPrivateNetworks && isPrivateHost(parsed.hostname)) {
+              throw new Error('SecurityError: Access to local/private network host ' + parsed.hostname + ' is blocked.');
+            }
+            const o = opts && typeof opts === 'object' ? opts : {};
+            const method = typeof o.method === 'string' && o.method.trim() ? o.method.trim().toUpperCase() : 'GET';
+            const headers = Object.assign({}, o.headers || {});
+            const formattedAuth = /^(Bearer|Basic|Token|ApiKey)\\s+/i.test(String(authHeaderValue))
+              ? String(authHeaderValue)
+              : 'Bearer ' + String(authHeaderValue);
+            headers['Authorization'] = formattedAuth;
+            if (!nativeFetch) throw new Error('SandboxError: fetch unavailable');
+            const res = await nativeFetch(parsed.toString(), {
+              method,
+              headers,
+              credentials: 'omit',
+              redirect: NET_POLICY.maxRedirects === 0 ? 'error' : 'manual',
+              referrerPolicy: 'no-referrer',
+              cache: 'no-store',
+              body: method !== 'GET' && method !== 'HEAD' && o.body !== undefined ? (typeof o.body === 'string' ? o.body : JSON.stringify(o.body)) : undefined,
+            });
+            const txt = await res.text();
+            let parsedData = txt;
+            try { parsedData = txt.trim() ? JSON.parse(txt) : null; } catch {}
+            return {
+              ok: res.ok,
+              status: res.status,
+              statusText: res.statusText,
+              url: res.url || parsed.toString(),
+              headers: {},
+              data: parsedData,
+              body: txt,
+            };
+          },
           __ejs_Proxy: nativeProxy,
           __ejs_stdin: Array.isArray(msg.stdin) ? msg.stdin : [...INITIAL_STDIN],
           __ejs_io: ioHandler,

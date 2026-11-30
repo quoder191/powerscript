@@ -1,13 +1,15 @@
 import { BROWSER_STDLIB_SOURCE } from './browser.ts';
 import { CORE_STDLIB_SOURCE } from './core.ts';
 import { MODULES_STDLIB_SOURCE } from './modules.ts';
+import { PPR_STDLIB_SOURCE } from './ppr.ts';
 import { STACK_LIBRARY_SOURCE } from './stack.ts';
 import { SYSTEM_STDLIB_SOURCE } from './system.ts';
 import { YOURGUI_STDLIB_SOURCE } from './yourgui/index.ts';
 
 export function buildRuntimePrelude(): string {
-  return `// EasyJS Modular Standard Library Prelude (Core · Browser · System · Stack)
+  return `// EasyJS Modular Standard Library Prelude (Core · Browser · System · Stack · PPR)
 const __ejs_host_fetch = typeof __ejs_fetch === "function" ? __ejs_fetch : null;
+const __ejs_host_authorized_fetch = typeof __ejs_authorized_fetch === "function" ? __ejs_authorized_fetch : null;
 const __ejs_host_Proxy = typeof __ejs_Proxy === "function" ? __ejs_Proxy : (typeof Proxy === "function" ? Proxy : null);
 const __ejs = (() => {
   const pointerEvents = [];
@@ -15,6 +17,7 @@ const __ejs = (() => {
   const ioHandler = typeof __ejs_io !== "undefined" && typeof __ejs_io === "object" && __ejs_io ? __ejs_io : null;
 
   const formatVal = (v) => {
+    if (typeof pprEngine !== "undefined") pprEngine.assertNotSecret(v, "string formatting / output");
     if (v === null || v === undefined) return "null";
     if (typeof v === "object" && v.__ptrKind) {
       if (!v.alive) return \`<\${v.__ptrKind} \${v.name}: dropped>\`;
@@ -34,6 +37,8 @@ const __ejs = (() => {
     }
     if (v instanceof Stack) return \`Stack[\${v._items.map(formatVal).join(", ")}]\`;
     if (v instanceof Queue) return \`Queue[\${v._items.map(formatVal).join(", ")}]\`;
+    if (typeof LinkedList !== "undefined" && v instanceof LinkedList) return v.toString();
+    if (typeof SinglyLinkedList !== "undefined" && v instanceof SinglyLinkedList) return v.toString();
     if (v instanceof Set) return \`Set{\${Array.from(v).map(formatVal).join(", ")}}\`;
     if (Array.isArray(v)) return "[" + v.map(formatVal).join(", ") + "]";
     if (typeof v === "object" && typeof v.toString === "function" && v.toString !== Object.prototype.toString) {
@@ -91,6 +96,341 @@ const __ejs = (() => {
     toString() { return \`Queue[\${this._items.map(formatVal).join(", ")}]\`; }
   }
 
+  class LinkedListNode {
+    constructor(val, prev = null, next = null) {
+      this.val = val;
+      this.value = val;
+      this.data = val;
+      this.prev = prev;
+      this.prevNode = prev;
+      this.next = next;
+      this.nextNode = next;
+    }
+  }
+
+  class LinkedList {
+    constructor(initial = []) {
+      this.headNode = null;
+      this.tailNode = null;
+      this.count = 0;
+      if (initial && typeof initial[Symbol.iterator] === "function") {
+        for (const item of initial) this.pushBack(item);
+      } else if (Array.isArray(initial)) {
+        for (let i = 0; i < initial.length; i++) this.pushBack(initial[i]);
+      }
+    }
+    get head() { return this.headNode ? this.headNode.val : null; }
+    get tail() { return this.tailNode ? this.tailNode.val : null; }
+    get length() { return this.count; }
+
+    pushFront(val) {
+      const node = new LinkedListNode(val, null, this.headNode);
+      if (this.headNode) {
+        this.headNode.prev = node;
+        this.headNode.prevNode = node;
+      } else {
+        this.tailNode = node;
+      }
+      this.headNode = node;
+      this.count++;
+      return this.count;
+    }
+    push(val) { return this.pushFront(val); }
+
+    pushBack(val) {
+      const node = new LinkedListNode(val, this.tailNode, null);
+      if (this.tailNode) {
+        this.tailNode.next = node;
+        this.tailNode.nextNode = node;
+      } else {
+        this.headNode = node;
+      }
+      this.tailNode = node;
+      this.count++;
+      return this.count;
+    }
+    append(val) { return this.pushBack(val); }
+
+    popFront() {
+      if (!this.headNode) throw new Error("EmptyCollectionError: Cannot popFront from empty LinkedList");
+      const val = this.headNode.val;
+      this.headNode = this.headNode.next;
+      if (this.headNode) {
+        this.headNode.prev = null;
+        this.headNode.prevNode = null;
+      } else {
+        this.tailNode = null;
+      }
+      this.count--;
+      return val;
+    }
+    pop() { return this.popFront(); }
+
+    popBack() {
+      if (!this.tailNode) throw new Error("EmptyCollectionError: Cannot popBack from empty LinkedList");
+      const val = this.tailNode.val;
+      this.tailNode = this.tailNode.prev;
+      if (this.tailNode) {
+        this.tailNode.next = null;
+        this.tailNode.nextNode = null;
+      } else {
+        this.headNode = null;
+      }
+      this.count--;
+      return val;
+    }
+    removeTail() { return this.popBack(); }
+
+    peekFront() { return this.headNode ? this.headNode.val : null; }
+    peek() { return this.peekFront(); }
+    peekBack() { return this.tailNode ? this.tailNode.val : null; }
+
+    _nodeAt(idx) {
+      if (idx < 0 || idx >= this.count) throw new Error("BoundsError: LinkedList index out of bounds");
+      if (idx < (this.count >> 1)) {
+        let cur = this.headNode;
+        for (let i = 0; i < idx; i++) cur = cur.next;
+        return cur;
+      } else {
+        let cur = this.tailNode;
+        for (let i = this.count - 1; i > idx; i--) cur = cur.prev;
+        return cur;
+      }
+    }
+
+    get(idx) {
+      if (idx < 0 || idx >= this.count) return null;
+      return this._nodeAt(idx).val;
+    }
+    getAt(idx) { return this.get(idx); }
+
+    insertAt(idx, val) {
+      if (idx < 0 || idx > this.count) throw new Error("BoundsError: LinkedList insertAt index out of bounds");
+      if (idx === 0) return this.pushFront(val);
+      if (idx === this.count) return this.pushBack(val);
+      const target = this._nodeAt(idx);
+      const before = target.prev;
+      const node = new LinkedListNode(val, before, target);
+      before.next = node;
+      before.nextNode = node;
+      target.prev = node;
+      target.prevNode = node;
+      this.count++;
+      return this.count;
+    }
+
+    removeAt(idx) {
+      if (idx < 0 || idx >= this.count) throw new Error("BoundsError: LinkedList removeAt index out of bounds");
+      if (idx === 0) return this.popFront();
+      if (idx === this.count - 1) return this.popBack();
+      const target = this._nodeAt(idx);
+      target.prev.next = target.next;
+      target.prev.nextNode = target.next;
+      target.next.prev = target.prev;
+      target.next.prevNode = target.prev;
+      this.count--;
+      return target.val;
+    }
+
+    reverse() {
+      let cur = this.headNode;
+      const oldHead = this.headNode;
+      this.headNode = this.tailNode;
+      this.tailNode = oldHead;
+      while (cur) {
+        const nxt = cur.next;
+        cur.next = cur.prev;
+        cur.nextNode = cur.prev;
+        cur.prev = nxt;
+        cur.prevNode = nxt;
+        cur = nxt;
+      }
+      return this;
+    }
+
+    indexOf(val) {
+      let cur = this.headNode;
+      let i = 0;
+      while (cur) {
+        if (cur.val === val || (typeof cur.val === "object" && JSON.stringify(cur.val) === JSON.stringify(val))) return i;
+        cur = cur.next;
+        i++;
+      }
+      return -1;
+    }
+
+    contains(val) { return this.indexOf(val) !== -1; }
+    isEmpty() { return this.count === 0; }
+    size() { return this.count; }
+    len() { return this.count; }
+    getLength() { return this.count; }
+
+    clear() {
+      this.headNode = null;
+      this.tailNode = null;
+      this.count = 0;
+      return this;
+    }
+
+    toArray() {
+      const out = [];
+      let cur = this.headNode;
+      while (cur) {
+        out.push(cur.val);
+        cur = cur.next;
+      }
+      return out;
+    }
+
+    toString() {
+      return \`LinkedList[\${this.toArray().map(formatVal).join(", ")}]\`;
+    }
+  }
+
+  class DoublyLinkedList extends LinkedList {}
+
+  class SinglyLinkedListNode {
+    constructor(data, next = null) {
+      this.data = data;
+      this.val = data;
+      this.value = data;
+      this.next = next;
+      this.nextNode = next;
+    }
+  }
+
+  class SinglyLinkedList {
+    constructor(initial = []) {
+      this.head = null;
+      this.tail = null;
+      this.length = 0;
+      if (initial && typeof initial[Symbol.iterator] === "function") {
+        for (const item of initial) this.append(item);
+      } else if (Array.isArray(initial)) {
+        for (let i = 0; i < initial.length; i++) this.append(initial[i]);
+      }
+    }
+    isEmpty() { return !this.head; }
+    size() { return this.length; }
+    len() { return this.length; }
+    getLength() { return this.length; }
+
+    push(data) {
+      const node = new SinglyLinkedListNode(data, this.head);
+      if (!this.head) {
+        this.head = node;
+        this.tail = node;
+      } else {
+        this.head = node;
+      }
+      this.length++;
+      return this.length;
+    }
+
+    append(data) {
+      const node = new SinglyLinkedListNode(data);
+      if (!this.head) {
+        this.head = node;
+        this.tail = node;
+      } else {
+        this.tail.next = node;
+        this.tail.nextNode = node;
+        this.tail = node;
+      }
+      this.length++;
+      return this.length;
+    }
+
+    pop() {
+      if (!this.head) throw new Error("Index out of bounds");
+      const node = this.head;
+      this.head = this.head.next;
+      if (!this.head) this.tail = null;
+      this.length--;
+      return node.data;
+    }
+
+    removeTail() {
+      if (!this.head) throw new Error("Index out of bounds");
+      const currentTail = this.tail;
+      if (this.head === this.tail) {
+        this.head = null;
+        this.tail = null;
+        this.length--;
+        return currentTail.data;
+      }
+      let cur = this.head;
+      while (cur.next !== currentTail) cur = cur.next;
+      this.tail = cur;
+      this.tail.next = null;
+      this.tail.nextNode = null;
+      this.length--;
+      return currentTail.data;
+    }
+
+    get(index) {
+      if (index < 0 || index >= this.length) return null;
+      let cur = this.head;
+      for (let i = 0; i < index; i++) {
+        if (!cur.next) return null;
+        cur = cur.next;
+      }
+      return cur ? cur.data : null;
+    }
+
+    insertAt(index, data) {
+      if (index < 0 || index > this.length) throw new Error("Index out of bounds");
+      if (index === 0) return this.push(data);
+      if (index === this.length) return this.append(data);
+      const newNode = new SinglyLinkedListNode(data);
+      let cur = this.head;
+      for (let i = 0; i < index - 1; i++) cur = cur.next;
+      newNode.next = cur.next;
+      newNode.nextNode = cur.next;
+      cur.next = newNode;
+      cur.nextNode = newNode;
+      this.length++;
+      return this.length;
+    }
+
+    removeAt(index) {
+      if (index < 0 || index >= this.length) throw new Error("Index out of bounds");
+      if (index === 0) return this.pop();
+      if (index === this.length - 1) return this.removeTail();
+      let prev = null;
+      let cur = this.head;
+      for (let i = 0; i < index; i++) {
+        prev = cur;
+        cur = cur.next;
+      }
+      prev.next = cur.next;
+      prev.nextNode = cur.next;
+      this.length--;
+      return cur.data;
+    }
+
+    clear() {
+      this.head = null;
+      this.tail = null;
+      this.length = 0;
+      return this;
+    }
+
+    toArray() {
+      const out = [];
+      let cur = this.head;
+      while (cur) {
+        out.push(cur.data);
+        cur = cur.next;
+      }
+      return out;
+    }
+
+    toString() {
+      return \`SinglyLinkedList[\${this.toArray().map(formatVal).join(", ")}]\`;
+    }
+  }
+
   const makeConstructible = (Cls) => {
     function Constructible(...args) {
       return new Cls(...args);
@@ -101,8 +441,12 @@ const __ejs = (() => {
 
   const StackCtor = makeConstructible(Stack);
   const QueueCtor = makeConstructible(Queue);
+  const LinkedListCtor = makeConstructible(LinkedList);
+  const SinglyLinkedListCtor = makeConstructible(SinglyLinkedList);
+  const DoublyLinkedListCtor = makeConstructible(DoublyLinkedList);
   const SetCtor = makeConstructible(Set);
 
+${PPR_STDLIB_SOURCE}
 ${CORE_STDLIB_SOURCE}
 ${BROWSER_STDLIB_SOURCE}
 ${SYSTEM_STDLIB_SOURCE}
@@ -424,9 +768,10 @@ ${MODULES_STDLIB_SOURCE}
   };
 
   const iter = (x) => {
+    pprEngine.assertNotSecret(x, "for..in");
     if (x === null || x === undefined) return [];
     if (Array.isArray(x) || typeof x === "string" || x instanceof Set) return x;
-    if (x instanceof Stack || x instanceof Queue) return x.toArray();
+    if (x instanceof Stack || x instanceof Queue || (typeof LinkedList !== "undefined" && x instanceof LinkedList) || (typeof SinglyLinkedList !== "undefined" && x instanceof SinglyLinkedList)) return x.toArray();
     if (typeof x[Symbol.iterator] === "function") return x;
     if (typeof x === "object") return Object.keys(x);
     return [];
@@ -442,6 +787,9 @@ ${MODULES_STDLIB_SOURCE}
     has: hasMember,
     loadModule,
     registerNativeModules,
+    __ppr: pprEngine,
+    crypto: cryptoLib,
+    auth: authLib,
     stack: stackLib,
     db: dbLib,
     server: serverLib,
@@ -451,22 +799,28 @@ ${MODULES_STDLIB_SOURCE}
     yourgui: yourguiLib,
     Stack: StackCtor,
     Queue: QueueCtor,
+    LinkedList: LinkedListCtor,
+    SinglyLinkedList: SinglyLinkedListCtor,
+    DoublyLinkedList: DoublyLinkedListCtor,
     Dict: (init) => ({ ...(init || {}) }),
     List: (...items) => (items.length === 1 && Array.isArray(items[0]) ? [...items[0]] : items),
     Set: SetCtor,
 
     // Core I/O & Type Conversions
     print: (...args) => {
+      for (const a of args) pprEngine.assertNotSecret(a, "print()");
       const text = args.map(formatVal).join(" ");
       console.log(text);
       return text;
     },
     println: (...args) => {
+      for (const a of args) pprEngine.assertNotSecret(a, "println()");
       const text = args.map(formatVal).join(" ");
       console.log(text);
       return text;
     },
     write: (...args) => {
+      for (const a of args) pprEngine.assertNotSecret(a, "write()");
       const text = args.map(formatVal).join(" ");
       console.log(text);
       return text;
@@ -475,17 +829,19 @@ ${MODULES_STDLIB_SOURCE}
     int: toInt,
     toFloat,
     float: toFloat,
-    toStr: (x) => formatVal(x),
-    str: (x) => formatVal(x),
-    toText: (x) => formatVal(x),
-    toBool: (x) => Boolean(x),
+    toStr: (x) => { pprEngine.assertNotSecret(x, "toStr()"); return formatVal(x); },
+    str: (x) => { pprEngine.assertNotSecret(x, "str()"); return formatVal(x); },
+    toText: (x) => { pprEngine.assertNotSecret(x, "toText()"); return formatVal(x); },
+    toBool: (x) => { pprEngine.assertNotSecret(x, "toBool()"); return Boolean(x); },
     len: getLength,
     length: getLength,
     typeOf: (x) => {
+      pprEngine.assertNotSecret(x, "typeOf()");
       if (x === null) return "null";
       if (Array.isArray(x)) return "array";
       if (x instanceof Stack) return "stack";
       if (x instanceof Queue) return "queue";
+      if ((typeof LinkedList !== "undefined" && x instanceof LinkedList) || (typeof SinglyLinkedList !== "undefined" && x instanceof SinglyLinkedList)) return "linkedlist";
       if (x instanceof Set) return "set";
       if (typeof x === "object" && x.__ptrKind) return \`ptr<\${x.__ptrKind}>\`;
       if (typeof x === "object" && x.__enumTag) return x.__enumName;
@@ -496,6 +852,7 @@ ${MODULES_STDLIB_SOURCE}
       return typeof x;
     },
     assert: (cond, msg = "Assertion failed") => {
+      pprEngine.assertNotSecret(cond, "assert()");
       if (!cond) throw new Error("AssertionError: " + msg);
       return true;
     },
@@ -538,9 +895,9 @@ ${MODULES_STDLIB_SOURCE}
     unique: (arr) => [...new Set(arr)],
     first: (arr) => arr[0] ?? null,
     last: (arr) => arr[arr.length - 1] ?? null,
-    keys: (obj) => Object.keys(obj || {}),
-    values: (obj) => Object.values(obj || {}),
-    entries: (obj) => Object.entries(obj || {}),
+    keys: (obj) => { pprEngine.assertNotSecret(obj, "keys()"); return Object.keys(obj || {}); },
+    values: (obj) => { pprEngine.assertNotSecret(obj, "values()"); return Object.values(obj || {}); },
+    entries: (obj) => { pprEngine.assertNotSecret(obj, "entries()"); return Object.entries(obj || {}); },
     map: (arr, fn) => arr.map(fn),
     reduce: (arr, fn, init) => arr.reduce(fn, init),
     sum: (arr) => arr.reduce((a, b) => a + b, 0),
@@ -576,7 +933,7 @@ ${MODULES_STDLIB_SOURCE}
       return out;
     },
     zip: (a, b) => a.map((v, i) => [v, b[i] ?? null]),
-    deepClone: (v) => JSON.parse(JSON.stringify(v)),
+    deepClone: (v) => { pprEngine.assertNotSecret(v, "deepClone()"); return JSON.parse(JSON.stringify(v)); },
     formatCurrency: (n, symbol = "$") => \`\${symbol}\${Number(n).toFixed(2)}\`,
     percent: (part, total) => (total === 0 ? "0%" : \`\${((part / total) * 100).toFixed(1)}%\`),
 
@@ -1108,8 +1465,8 @@ ${MODULES_STDLIB_SOURCE}
   };
 })();
 const {
-  stack, db, server, ui, http, pkg, yourgui,
-  Stack, Queue, Dict, List, Set: EjsSet,
+  stack, db, server, ui, http, pkg, yourgui, crypto, auth,
+  Stack, Queue, LinkedList, SinglyLinkedList, DoublyLinkedList, Dict, List, Set: EjsSet,
   print, println, write, input, ask, prompt, inputInt, inputFloat, confirm, alert,
   browser, copy, speak, listen, fetch,
   sleep, time, date, timer, interval, stop, exit, download, readFile, writeFile, deleteFile,

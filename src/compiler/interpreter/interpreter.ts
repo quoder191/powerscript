@@ -35,6 +35,7 @@ import {
   type DbTransactionSession,
   type QueryOptions,
 } from '../stdlib/realtimeDb.ts';
+import { createPprRuntime, type PprRuntimeInstance } from '../stdlib/ppr.ts';
 
 class ReturnSignal {
   public readonly value: unknown;
@@ -160,6 +161,9 @@ class Environment {
   public assign(name: string, value: unknown): void {
     if (this.values.has(name)) {
       const binding = this.values.get(name)!;
+      if (binding.kind === 'secret') {
+        throw new Error(`SecurityError: Protected secret '${name}' is permanently immutable and cannot be reassigned.`);
+      }
       if (!binding.mutable) {
         throw new Error(`TypeError: Cannot reassign constant '${name}'`);
       }
@@ -179,13 +183,13 @@ class Environment {
     this.define(name, value, true, 'variable');
   }
 
-  public snapshotVariables(): DebugVariable[] {
+  public snapshotVariables(ppr?: PprRuntimeInstance): DebugVariable[] {
     const out: DebugVariable[] = [];
     let cur: Environment | null = this;
     const seen = new Set<string>();
     while (cur && cur.parent !== null) {
       for (const [name, binding] of cur.values.entries()) {
-        if (seen.has(name)) continue;
+        if (binding.kind === 'internal' || seen.has(name)) continue;
         seen.add(name);
         let rawVal: unknown = binding.value;
         try {
@@ -193,9 +197,18 @@ class Environment {
         } catch {
           rawVal = '<unreadable>';
         }
+        if (ppr?.isSecret(rawVal)) {
+          out.push({ name, value: '<secret [protected]>', type: 'secret', scope: cur.label });
+          continue;
+        }
+        if (ppr?.isSecretClassInstance(rawVal)) {
+          const clsName = (rawVal as EjsInstance)?.classDef?.name ?? 'SecretClass';
+          out.push({ name, value: `<${clsName} [protected]>`, type: clsName, scope: cur.label });
+          continue;
+        }
         out.push({
           name,
-          value: formatVal(rawVal),
+          value: ppr ? ppr.scrubText(formatVal(rawVal)) : formatVal(rawVal),
           type: inferRuntimeType(rawVal),
           scope: cur.label,
         });
@@ -205,7 +218,7 @@ class Environment {
     // Include user-defined globals (skip internal stdlib functions)
     if (cur) {
       for (const [name, binding] of cur.values.entries()) {
-        if (binding.kind === 'stdlib' || seen.has(name)) continue;
+        if (binding.kind === 'stdlib' || binding.kind === 'internal' || seen.has(name)) continue;
         seen.add(name);
         let rawVal: unknown = binding.value;
         try {
@@ -213,9 +226,18 @@ class Environment {
         } catch {
           rawVal = '<unreadable>';
         }
+        if (ppr?.isSecret(rawVal)) {
+          out.push({ name, value: '<secret [protected]>', type: 'secret', scope: cur.label });
+          continue;
+        }
+        if (ppr?.isSecretClassInstance(rawVal)) {
+          const clsName = (rawVal as EjsInstance)?.classDef?.name ?? 'SecretClass';
+          out.push({ name, value: `<${clsName} [protected]>`, type: clsName, scope: cur.label });
+          continue;
+        }
         out.push({
           name,
-          value: formatVal(rawVal),
+          value: ppr ? ppr.scrubText(formatVal(rawVal)) : formatVal(rawVal),
           type: inferRuntimeType(rawVal),
           scope: cur.label,
         });
@@ -232,6 +254,8 @@ interface EjsClassDef {
   superDef: EjsClassDef | null;
   closure: Environment;
   staticProps: Record<string, unknown>;
+  staticSecretFields?: Record<string, object>;
+  secretRealm?: { realmName: string; grantToken: object } | string;
 }
 
 interface EjsInstance {
@@ -255,6 +279,7 @@ interface EjsCallable {
   closure: Environment;
   boundSelf?: unknown;
   boundSuper?: EjsClassDef | null;
+  ownerClass?: EjsClassDef;
 }
 
 class EjsStack {
@@ -301,11 +326,191 @@ class EjsQueue {
   toString() { return `Queue[${this._items.map(formatVal).join(', ')}]`; }
 }
 
+interface EjsListNode {
+  val: unknown;
+  prev: EjsListNode | null;
+  next: EjsListNode | null;
+}
+
+class EjsLinkedList {
+  public headNode: EjsListNode | null = null;
+  public tailNode: EjsListNode | null = null;
+  public count = 0;
+
+  constructor(init: unknown = []) {
+    if (init && typeof (init as Record<string, unknown>)[Symbol.iterator] === 'function') {
+      for (const item of (init as Iterable<unknown>)) this.pushBack(item);
+    } else if (Array.isArray(init)) {
+      for (let i = 0; i < init.length; i++) this.pushBack(init[i]);
+    } else if (init instanceof EjsStack || init instanceof EjsQueue || init instanceof EjsLinkedList) {
+      for (const item of init.toArray()) this.pushBack(item);
+    }
+  }
+
+  get head() { return this.headNode ? this.headNode.val : null; }
+  get tail() { return this.tailNode ? this.tailNode.val : null; }
+  get length() { return this.count; }
+
+  pushFront(val: unknown): number {
+    const node: EjsListNode = { val, prev: null, next: this.headNode };
+    if (this.headNode) {
+      this.headNode.prev = node;
+    } else {
+      this.tailNode = node;
+    }
+    this.headNode = node;
+    this.count++;
+    return this.count;
+  }
+  push(val: unknown): number { return this.pushFront(val); }
+
+  pushBack(val: unknown): number {
+    const node: EjsListNode = { val, prev: this.tailNode, next: null };
+    if (this.tailNode) {
+      this.tailNode.next = node;
+    } else {
+      this.headNode = node;
+    }
+    this.tailNode = node;
+    this.count++;
+    return this.count;
+  }
+  append(val: unknown): number { return this.pushBack(val); }
+
+  popFront(): unknown {
+    if (!this.headNode) throw new Error('EmptyCollectionError: Cannot popFront from empty LinkedList');
+    const val = this.headNode.val;
+    this.headNode = this.headNode.next;
+    if (this.headNode) {
+      this.headNode.prev = null;
+    } else {
+      this.tailNode = null;
+    }
+    this.count--;
+    return val;
+  }
+  pop(): unknown { return this.popFront(); }
+
+  popBack(): unknown {
+    if (!this.tailNode) throw new Error('EmptyCollectionError: Cannot popBack from empty LinkedList');
+    const val = this.tailNode.val;
+    this.tailNode = this.tailNode.prev;
+    if (this.tailNode) {
+      this.tailNode.next = null;
+    } else {
+      this.headNode = null;
+    }
+    this.count--;
+    return val;
+  }
+  removeTail(): unknown { return this.popBack(); }
+
+  peekFront(): unknown { return this.headNode ? this.headNode.val : null; }
+  peek(): unknown { return this.peekFront(); }
+  peekBack(): unknown { return this.tailNode ? this.tailNode.val : null; }
+
+  private _nodeAt(idx: number): EjsListNode {
+    if (idx < 0 || idx >= this.count) throw new Error('BoundsError: LinkedList index out of bounds');
+    if (idx < (this.count >> 1)) {
+      let cur = this.headNode!;
+      for (let i = 0; i < idx; i++) cur = cur.next!;
+      return cur;
+    } else {
+      let cur = this.tailNode!;
+      for (let i = this.count - 1; i > idx; i--) cur = cur.prev!;
+      return cur;
+    }
+  }
+
+  get(idx: number): unknown {
+    if (idx < 0 || idx >= this.count) return null;
+    return this._nodeAt(idx).val;
+  }
+  getAt(idx: number): unknown { return this.get(idx); }
+
+  insertAt(idx: number, val: unknown): number {
+    if (idx < 0 || idx > this.count) throw new Error('BoundsError: LinkedList insertAt index out of bounds');
+    if (idx === 0) return this.pushFront(val);
+    if (idx === this.count) return this.pushBack(val);
+    const target = this._nodeAt(idx);
+    const before = target.prev!;
+    const node: EjsListNode = { val, prev: before, next: target };
+    before.next = node;
+    target.prev = node;
+    this.count++;
+    return this.count;
+  }
+
+  removeAt(idx: number): unknown {
+    if (idx < 0 || idx >= this.count) throw new Error('BoundsError: LinkedList removeAt index out of bounds');
+    if (idx === 0) return this.popFront();
+    if (idx === this.count - 1) return this.popBack();
+    const target = this._nodeAt(idx);
+    target.prev!.next = target.next;
+    target.next!.prev = target.prev;
+    this.count--;
+    return target.val;
+  }
+
+  reverse(): this {
+    let cur = this.headNode;
+    const oldHead = this.headNode;
+    this.headNode = this.tailNode;
+    this.tailNode = oldHead;
+    while (cur) {
+      const nxt = cur.next;
+      cur.next = cur.prev;
+      cur.prev = nxt;
+      cur = nxt;
+    }
+    return this;
+  }
+
+  indexOf(val: unknown): number {
+    let cur = this.headNode;
+    let i = 0;
+    while (cur) {
+      if (cur.val === val || (typeof cur.val === 'object' && JSON.stringify(cur.val) === JSON.stringify(val))) return i;
+      cur = cur.next;
+      i++;
+    }
+    return -1;
+  }
+
+  contains(val: unknown): boolean { return this.indexOf(val) !== -1; }
+  isEmpty(): boolean { return this.count === 0; }
+  size(): number { return this.count; }
+  len(): number { return this.count; }
+  getLength(): number { return this.count; }
+
+  clear(): this {
+    this.headNode = null;
+    this.tailNode = null;
+    this.count = 0;
+    return this;
+  }
+
+  toArray(): unknown[] {
+    const out: unknown[] = [];
+    let cur = this.headNode;
+    while (cur) {
+      out.push(cur.val);
+      cur = cur.next;
+    }
+    return out;
+  }
+
+  toString(): string {
+    return `LinkedList[${this.toArray().map(formatVal).join(', ')}]`;
+  }
+}
+
 function inferRuntimeType(v: unknown): string {
   if (v === null || v === undefined) return 'null';
   if (Array.isArray(v)) return 'array';
   if (v instanceof EjsStack) return 'stack';
   if (v instanceof EjsQueue) return 'queue';
+  if (v instanceof EjsLinkedList) return 'linkedlist';
   if (v instanceof Set) return 'set';
   if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'float';
   if (typeof v === 'string') return 'string';
@@ -346,12 +551,15 @@ function formatVal(v: unknown): string {
       const vals = obj.__payload ? Object.values(obj.__payload as object).map(formatVal).join(', ') : '';
       return vals ? `${obj.__enumName}.${obj.__enumTag}(${vals})` : `${obj.__enumName}.${obj.__enumTag}`;
     }
-    if (obj instanceof EjsStack || obj instanceof EjsQueue) return obj.toString();
+    if (obj instanceof EjsStack || obj instanceof EjsQueue || obj instanceof EjsLinkedList) return obj.toString();
     if (obj instanceof Set) return `Set{${Array.from(obj).map(formatVal).join(', ')}}`;
     if (Array.isArray(v)) return '[' + v.map(formatVal).join(', ') + ']';
     if (obj.__structName && typeof obj.toString === 'function') return String((obj.toString as () => string)());
     if (obj.__isEjsInstance) {
       const inst = v as EjsInstance;
+      if (inst.classDef?.decl?.isSecretClass) {
+        return `<${inst.classDef.name} [protected]>`;
+      }
       try {
         return `${inst.classDef.name} ${JSON.stringify(inst.fields)}`;
       } catch {
@@ -412,6 +620,9 @@ export class ASTInterpreter {
   private readonly options: InterpreterOptions;
   private readonly securityPolicy: CompilerSecurityPolicy;
   private readonly networkManager: NetworkPolicyManager;
+  private readonly ppr: PprRuntimeInstance;
+  private readonly secretClassVault = new WeakMap<object, Record<string, object>>();
+  private readonly realmStack: Array<{ realmName: string; grantToken: object }> = [];
   private sandboxGlobalThis: Record<string, unknown> | null = null;
 
   private currentModulePath: string;
@@ -432,6 +643,7 @@ export class ASTInterpreter {
 
   constructor(options: InterpreterOptions = {}) {
     this.options = options;
+    this.ppr = createPprRuntime(typeof Proxy === 'function' ? Proxy : null);
     this.realtimeDb = options.ephemeral
       ? createRealtimeDatabase({ ephemeral: true })
       : getGlobalRealtimeDb();
@@ -445,7 +657,7 @@ export class ASTInterpreter {
     this.globalEnv = new Environment(null, 'global');
     this.activeEnv = this.globalEnv;
     this.yourgui = new YourGuiEngine({
-      formatVal,
+      formatVal: (val) => this.formatUserValue(val, 'yourgui render'),
       invokeCallback: (fn, args) => this.invokeCallableValue(fn, args, 0),
       onVisualUpdate: (item) => {
         if (item.kind === 'yourgui') {
@@ -464,6 +676,26 @@ export class ASTInterpreter {
       this.yourgui.dispatchEvent(elementId, eventType, payload)
     );
     this.installStdlib(this.globalEnv);
+  }
+
+  private currentPprRealm(): { realmName: string; grantToken: object } | string {
+    return this.realmStack.length > 0 ? this.realmStack[this.realmStack.length - 1] : '__app__';
+  }
+
+  private formatUserValue(v: unknown, op = 'string conversion'): string {
+    this.ppr.assertNotSecret(v, op);
+    return this.ppr.scrubText(formatVal(v));
+  }
+
+  private isSecretFieldOnClass(classDef: EjsClassDef, fieldName: string, isStatic = false): boolean {
+    let cur: EjsClassDef | null = classDef;
+    while (cur) {
+      if (cur.decl.fields.some((f) => f.isSecret && Boolean(f.isStatic) === isStatic && f.name === fieldName)) {
+        return true;
+      }
+      cur = cur.superDef;
+    }
+    return false;
   }
 
   private getSandboxGlobalThis(): Record<string, unknown> {
@@ -510,14 +742,14 @@ export class ASTInterpreter {
     return {
       status,
       currentLine: this.currentLine,
-      variables: this.activeEnv.snapshotVariables(),
+      variables: this.activeEnv.snapshotVariables(this.ppr),
       callStack: [...this.callStack],
       logs: [...this.logs],
       visualOutputs: [...this.visualOutputs],
       registeredRoutes: this.routes.map((r) => ({ method: r.method, path: r.path })),
       pointerEvents: [...this.pointerEvents],
       durationMs: Number((performance.now() - this.startTime).toFixed(2)),
-      error,
+      error: error !== undefined ? this.ppr.scrubText(error) : undefined,
     };
   }
 
@@ -543,7 +775,7 @@ export class ASTInterpreter {
         pointerEvents: [...this.pointerEvents],
         visualOutputs: [...this.visualOutputs],
         registeredRoutes: this.routes.map((r) => ({ method: r.method, path: r.path })),
-        finalVariables: this.activeEnv.snapshotVariables(),
+        finalVariables: this.activeEnv.snapshotVariables(this.ppr),
         durationMs,
       };
     } catch (err) {
@@ -555,19 +787,20 @@ export class ASTInterpreter {
           pointerEvents: [...this.pointerEvents],
           visualOutputs: [...this.visualOutputs],
           registeredRoutes: this.routes.map((r) => ({ method: r.method, path: r.path })),
-          finalVariables: this.activeEnv.snapshotVariables(),
+          finalVariables: this.activeEnv.snapshotVariables(this.ppr),
           durationMs,
           haltedByExit: true,
         };
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = this.ppr.scrubText(rawMsg);
       this.options.onPause?.(this.getSnapshot('error', msg));
       return {
         logs: [...this.logs],
         pointerEvents: [...this.pointerEvents],
         visualOutputs: [...this.visualOutputs],
         registeredRoutes: this.routes.map((r) => ({ method: r.method, path: r.path })),
-        finalVariables: this.activeEnv.snapshotVariables(),
+        finalVariables: this.activeEnv.snapshotVariables(this.ppr),
         durationMs,
         error: msg,
       };
@@ -670,10 +903,34 @@ export class ASTInterpreter {
     await this.maybePauseAt(stmt.line, env);
 
     switch (stmt.kind) {
+      case 'PrivateRealmDeclaration': {
+        const grant = this.ppr.createRealm(
+          stmt.name,
+          stmt.capabilities,
+          stmt.allowedOrigins ?? null
+        );
+        this.realmStack.push(grant);
+        try {
+          return await this.execBlock(stmt.body, env, `realm:${stmt.name}`);
+        } finally {
+          this.realmStack.pop();
+          this.ppr.destroyRealm(grant);
+        }
+      }
+
       case 'VarDeclaration': {
+        if (stmt.isSecret) {
+          const initVal = stmt.initializer ? await this.evalExpr(stmt.initializer, env) : '';
+          this.ppr.assertNotSecret(initVal, 'secret initialization');
+          const handle = this.ppr.createSecret(initVal, this.currentPprRealm(), stmt.name);
+          env.define(stmt.name, handle, false, 'secret');
+          if (stmt.isExported) this.registerModuleExport(stmt.name, env);
+          return handle;
+        }
         if (stmt.pointerMode === 'cpp_ref') {
           if (stmt.initializer) {
             const lval = await this.resolveLValueRef(stmt.initializer, env);
+            this.ppr.assertNotSecret(lval.getter(), 'reference alias');
             env.defineAlias(stmt.name, lval.getter, lval.setter, !stmt.typeAnnotation?.isConst, 'cpp_ref');
             return lval.getter();
           }
@@ -700,6 +957,7 @@ export class ASTInterpreter {
           (stmt.initializer.op === 'borrow' || stmt.initializer.op === 'addr')
         ) {
           const target = await this.evalExpr(stmt.initializer.argument, env);
+          this.ppr.assertNotSecret(target, 'borrow reference');
           const val = this.makeBorrow(target, stmt.name);
           env.define(stmt.name, val, stmt.mutable, stmt.mutable ? 'variable' : 'const');
           return val;
@@ -709,6 +967,12 @@ export class ASTInterpreter {
           : stmt.pointerMode === 'ptr' || stmt.pointerMode === 'unique' || stmt.pointerMode === 'weak'
             ? null
             : this.defaultForType(stmt.typeAnnotation?.name);
+        if (this.ppr.isSecret(val)) {
+          throw new Error(`SecurityError: Secret values cannot be exposed via 'variable '${stmt.name}''.`);
+        }
+        if (!this.ppr.isSecretClassInstance(val)) {
+          this.ppr.assertNotSecret(val, `variable '${stmt.name}'`);
+        }
         if (
           stmt.pointerMode === 'own' &&
           stmt.initializer?.kind !== 'PointerExpression' &&
@@ -763,10 +1027,29 @@ export class ASTInterpreter {
             superDef = found as EjsClassDef;
           }
         }
+        if (superDef?.decl.isSecretClass) {
+          throw new Error(
+            `SecurityError: Class '${stmt.name}' cannot extend secret class '${superDef.name}'.`
+          );
+        }
+        const secretRealm = stmt.isSecretClass ? this.currentPprRealm() : undefined;
         const staticProps: Record<string, unknown> = {};
+        const staticSecretFields: Record<string, object> = {};
         for (const f of stmt.fields) {
           if (f.isStatic) {
-            staticProps[f.name] = f.initializer ? await this.evalExpr(f.initializer, env) : null;
+            if (f.isSecret) {
+              const initVal = f.initializer ? await this.evalExpr(f.initializer, env) : '';
+              this.ppr.assertNotSecret(initVal, `secret field '${stmt.name}.${f.name}'`);
+              staticSecretFields[f.name] = this.ppr.createSecret(
+                initVal,
+                secretRealm ?? '__app__',
+                `${stmt.name}.${f.name}`
+              );
+            } else {
+              const sv = f.initializer ? await this.evalExpr(f.initializer, env) : null;
+              this.ppr.assertNotSecret(sv, `static field '${stmt.name}.${f.name}'`);
+              staticProps[f.name] = sv;
+            }
           }
         }
         const classDef: EjsClassDef = {
@@ -776,6 +1059,7 @@ export class ASTInterpreter {
           superDef,
           closure: env,
           staticProps,
+          ...(stmt.isSecretClass ? { staticSecretFields, secretRealm } : {}),
         };
         for (const m of stmt.methods) {
           if (m.isStatic) {
@@ -785,6 +1069,7 @@ export class ASTInterpreter {
               params: m.params,
               body: m.body,
               closure: env,
+              ownerClass: classDef,
             } satisfies EjsCallable;
           }
         }
@@ -942,7 +1227,9 @@ export class ASTInterpreter {
       }
 
       case 'RepeatStatement': {
-        const count = Number(await this.evalExpr(stmt.count, env));
+        const rawCount = await this.evalExpr(stmt.count, env);
+        this.ppr.assertNotSecret(rawCount, 'repeat count');
+        const count = Number(rawCount);
         for (let i = 0; i < count; i++) {
           await this.tickLoop();
           try {
@@ -958,6 +1245,14 @@ export class ASTInterpreter {
 
       case 'ReturnStatement': {
         const val = stmt.value ? await this.evalExpr(stmt.value, env) : undefined;
+        if (val !== undefined) {
+          if (this.ppr.isSecret(val)) {
+            throw new Error("SecurityError: Secret values cannot be exposed via 'return statement'.");
+          }
+          if (!this.ppr.isSecretClassInstance(val)) {
+            this.ppr.assertNotSecret(val, 'return statement');
+          }
+        }
         throw new ReturnSignal(val);
       }
 
@@ -976,7 +1271,11 @@ export class ASTInterpreter {
           }
           const catchEnv = new Environment(env, 'catch');
           if (stmt.catchVar) {
-            const val = err instanceof Error ? err.message : err;
+            const val = err instanceof Error
+              ? this.ppr.scrubText(err.message)
+              : this.ppr.isSecret(err)
+                ? '<secret [protected]>'
+                : this.ppr.scrubText(String(err));
             catchEnv.define(stmt.catchVar, val, true, 'variable');
           }
           return this.execBlock(stmt.catchBlock, catchEnv, 'catch', true);
@@ -985,7 +1284,12 @@ export class ASTInterpreter {
 
       case 'ThrowStatement': {
         const val = await this.evalExpr(stmt.value, env);
-        throw val instanceof Error ? val : new Error(formatVal(val));
+        this.ppr.assertNotSecret(val, 'throw statement');
+        if (val instanceof Error) {
+          val.message = this.ppr.scrubText(val.message);
+          throw val;
+        }
+        throw new Error(this.formatUserValue(val, 'throw statement'));
       }
 
       case 'DeferStatement':
@@ -993,6 +1297,7 @@ export class ASTInterpreter {
 
       case 'DropStatement': {
         const target = await this.evalExpr(stmt.target, env);
+        this.ppr.assertNotSecret(target, 'drop statement');
         this.dropPointer(target, Boolean(stmt.isArrayDelete));
         return null;
       }
@@ -1015,6 +1320,21 @@ export class ASTInterpreter {
           return this.getSandboxGlobalThis();
         }
         if (!env.has(expr.name)) {
+          if (env.has('__ppr_secret_class')) {
+            const ownerClass = env.get('__ppr_secret_class') as EjsClassDef | null;
+            const ownerSelf = env.has('__ppr_secret_self')
+              ? (env.get('__ppr_secret_self') as EjsInstance | null)
+              : null;
+            if (ownerSelf && this.isSecretFieldOnClass(ownerSelf.classDef, expr.name, false)) {
+              return this.ppr.getClassField(this.secretClassVault, ownerSelf, expr.name);
+            }
+            if (
+              ownerClass?.staticSecretFields &&
+              Object.prototype.hasOwnProperty.call(ownerClass.staticSecretFields, expr.name)
+            ) {
+              return ownerClass.staticSecretFields[expr.name];
+            }
+          }
           if (this.securityPolicy.globals.forbidDynamicEval && INTERPRETER_EVAL_GLOBALS.has(expr.name)) {
             throw new Error(`SecurityError: Dynamic code evaluation via '${expr.name}' is disabled in sandbox`);
           }
@@ -1034,33 +1354,46 @@ export class ASTInterpreter {
         let out = '';
         for (const p of expr.parts) {
           if (p.kind === 'text') out += p.value;
-          else out += formatVal(await this.evalExpr(p.expression, env));
+          else out += this.formatUserValue(await this.evalExpr(p.expression, env), 'string interpolation');
         }
         return out;
       }
 
       case 'ArrayLiteral': {
         const arr: unknown[] = [];
-        for (const e of expr.elements) arr.push(await this.evalExpr(e, env));
+        for (const e of expr.elements) {
+          const v = await this.evalExpr(e, env);
+          this.ppr.assertNotSecret(v, 'array literal');
+          arr.push(v);
+        }
         return arr;
       }
 
       case 'MapLiteral': {
         const obj: Record<string, unknown> = {};
         for (const entry of expr.entries) {
-          const k = String(await this.evalExpr(entry.key, env));
+          const rawKey = await this.evalExpr(entry.key, env);
+          this.ppr.assertNotSecret(rawKey, 'map literal key');
+          const k = String(rawKey);
           if (this.isBlockedProperty(k)) {
             throw new Error(`SecurityError: Property key '${k}' is blocked in sandbox`);
           }
           const v = await this.evalExpr(entry.value, env);
+          if (!expr.isNamedArgs) {
+            this.ppr.assertNotSecret(v, 'map literal');
+          }
           obj[k] = v;
         }
         return obj;
       }
 
       case 'RangeExpression': {
-        const s = Number(await this.evalExpr(expr.start, env));
-        const e = Number(await this.evalExpr(expr.end, env));
+        const rs = await this.evalExpr(expr.start, env);
+        const re = await this.evalExpr(expr.end, env);
+        this.ppr.assertNotSecret(rs, 'range expression');
+        this.ppr.assertNotSecret(re, 'range expression');
+        const s = Number(rs);
+        const e = Number(re);
         const out: number[] = [];
         const lim = expr.inclusive ? e + 1 : e;
         for (let i = s; i < lim; i++) out.push(i);
@@ -1069,6 +1402,7 @@ export class ASTInterpreter {
 
       case 'UnaryExpression': {
         const val = await this.evalExpr(expr.operand, env);
+        this.ppr.assertNotSecret(val, `unary '${expr.operator}'`);
         if (expr.operator === '!') return !this.isTruthy(val);
         if (expr.operator === '-') return -Number(val);
         return val;
@@ -1076,7 +1410,13 @@ export class ASTInterpreter {
 
       case 'UpdateExpression': {
         if (expr.argument.kind === 'Identifier') {
-          const cur = Number(env.get(expr.argument.name));
+          const owner = env.findOwner(expr.argument.name);
+          if (owner?.values.get(expr.argument.name)?.kind === 'secret') {
+            throw new Error(`SecurityError: Protected secret '${expr.argument.name}' is permanently immutable.`);
+          }
+          const rawCur = env.get(expr.argument.name);
+          this.ppr.assertNotSecret(rawCur, 'update expression');
+          const cur = Number(rawCur);
           const next = expr.operator === '++' ? cur + 1 : cur - 1;
           env.assign(expr.argument.name, next);
           return expr.prefix ? next : cur;
@@ -1087,6 +1427,8 @@ export class ASTInterpreter {
       case 'BinaryExpression': {
         const left = await this.evalExpr(expr.left, env);
         const right = await this.evalExpr(expr.right, env);
+        this.ppr.assertNotSecret(left, `binary '${expr.operator}'`);
+        this.ppr.assertNotSecret(right, `binary '${expr.operator}'`);
         switch (expr.operator) {
           case '+':
             if (
@@ -1128,9 +1470,23 @@ export class ASTInterpreter {
 
       case 'LogicalExpression': {
         const left = await this.evalExpr(expr.left, env);
-        if (expr.operator === 'and') return this.isTruthy(left) ? await this.evalExpr(expr.right, env) : left;
-        if (expr.operator === 'or') return this.isTruthy(left) ? left : await this.evalExpr(expr.right, env);
-        return left !== null && left !== undefined ? left : await this.evalExpr(expr.right, env);
+        this.ppr.assertNotSecret(left, `logical '${expr.operator}'`);
+        if (expr.operator === 'and') {
+          if (!this.isTruthy(left)) return left;
+          const r = await this.evalExpr(expr.right, env);
+          this.ppr.assertNotSecret(r, "logical 'and'");
+          return r;
+        }
+        if (expr.operator === 'or') {
+          if (this.isTruthy(left)) return left;
+          const r = await this.evalExpr(expr.right, env);
+          this.ppr.assertNotSecret(r, "logical 'or'");
+          return r;
+        }
+        if (left !== null && left !== undefined) return left;
+        const r = await this.evalExpr(expr.right, env);
+        this.ppr.assertNotSecret(r, "logical '??'");
+        return r;
       }
 
       case 'ConditionalExpression': {
@@ -1142,6 +1498,12 @@ export class ASTInterpreter {
 
       case 'AssignmentExpression': {
         const rhs = await this.evalExpr(expr.value, env);
+        if (this.ppr.isSecret(rhs)) {
+          throw new Error("SecurityError: Secret values cannot be exposed via 'assignment'.");
+        }
+        if (!this.ppr.isSecretClassInstance(rhs)) {
+          this.ppr.assertNotSecret(rhs, 'assignment');
+        }
         if (expr.target.kind === 'Identifier') {
           if (expr.target.name === 'globalThis') {
             throw new Error("SecurityError: Reassigning 'globalThis' is forbidden");
@@ -1157,6 +1519,21 @@ export class ASTInterpreter {
             throw new Error(`SecurityError: Access to '${expr.target.property}' is blocked in sandbox`);
           }
           const obj = (await this.evalExpr(expr.target.object, env)) as Record<string, unknown>;
+          if (this.ppr.isSecret(obj)) {
+            throw new Error('SecurityError: Protected secret values are permanently immutable.');
+          }
+          if (obj && (obj as unknown as EjsInstance).__isEjsInstance) {
+            const inst = obj as unknown as EjsInstance;
+            if (this.isSecretFieldOnClass(inst.classDef, expr.target.property, false)) {
+              throw new Error(`SecurityError: Protected secret field '${expr.target.property}' is permanently immutable.`);
+            }
+          }
+          if (obj && (obj as unknown as EjsClassDef).__isEjsClass) {
+            const cls = obj as unknown as EjsClassDef;
+            if (cls.staticSecretFields && Object.prototype.hasOwnProperty.call(cls.staticSecretFields, expr.target.property)) {
+              throw new Error(`SecurityError: Protected static secret '${cls.name}.${expr.target.property}' is permanently immutable.`);
+            }
+          }
           const targetObj = obj && (obj as unknown as EjsInstance).__isEjsInstance
             ? (obj as unknown as EjsInstance).fields
             : obj && (obj as unknown as EjsClassDef).__isEjsClass
@@ -1171,6 +1548,8 @@ export class ASTInterpreter {
         if (expr.target.kind === 'IndexExpression') {
           const obj = (await this.evalExpr(expr.target.object, env)) as Record<string, unknown>;
           const idx = await this.evalExpr(expr.target.index, env);
+          this.ppr.assertNotSecret(obj, 'index assignment');
+          this.ppr.assertNotSecret(idx, 'index assignment key');
           if (obj && typeof obj === 'object' && obj.__ptrKind === 'ptr') {
             if (!obj.alive) throw new Error(`NullPointerError: Write to freed/null pointer '${obj.name}'`);
             if (obj.isConst) throw new Error(`RuntimeRuleError: Cannot modify value through const pointer '${obj.name}'`);
@@ -1208,6 +1587,7 @@ export class ASTInterpreter {
         }
         if (expr.target.kind === 'PointerExpression' && expr.target.op === 'deref') {
           const ptr = (await this.evalExpr(expr.target.argument, env)) as Record<string, unknown>;
+          this.ppr.assertNotSecret(ptr, 'pointer deref assignment');
           const finalVal = expr.operator === '='
             ? rhs
             : this.applyCompoundOp(expr.operator, this.derefPointer(ptr), rhs);
@@ -1219,16 +1599,38 @@ export class ASTInterpreter {
 
       case 'PointerExpression': {
         switch (expr.op) {
-          case 'own': return this.makeOwn(await this.evalExpr(expr.argument, env));
-          case 'shared': return this.makeShared(await this.evalExpr(expr.argument, env));
-          case 'borrow': return this.makeBorrow(await this.evalExpr(expr.argument, env));
-          case 'move': return this.movePointer(await this.evalExpr(expr.argument, env));
-          case 'deref': return this.derefPointer(await this.evalExpr(expr.argument, env));
+          case 'own': {
+            const v = await this.evalExpr(expr.argument, env);
+            this.ppr.assertNotSecret(v, 'own pointer');
+            return this.makeOwn(v);
+          }
+          case 'shared': {
+            const v = await this.evalExpr(expr.argument, env);
+            this.ppr.assertNotSecret(v, 'shared pointer');
+            return this.makeShared(v);
+          }
+          case 'borrow': {
+            const v = await this.evalExpr(expr.argument, env);
+            this.ppr.assertNotSecret(v, 'borrow pointer');
+            return this.makeBorrow(v);
+          }
+          case 'move': {
+            const v = await this.evalExpr(expr.argument, env);
+            this.ppr.assertNotSecret(v, 'move pointer');
+            return this.movePointer(v);
+          }
+          case 'deref': {
+            const v = await this.evalExpr(expr.argument, env);
+            this.ppr.assertNotSecret(v, 'deref pointer');
+            return this.derefPointer(v);
+          }
           case 'addr': return this.makeAddrPtr(expr.argument, env, 'ptr', false);
-          case 'sizeof':
-            return expr.sizeofTypeName
-              ? this.evalSizeof(expr.sizeofTypeName)
-              : this.evalSizeof(await this.evalExpr(expr.argument, env));
+          case 'sizeof': {
+            if (expr.sizeofTypeName) return this.evalSizeof(expr.sizeofTypeName);
+            const v = await this.evalExpr(expr.argument, env);
+            this.ppr.assertNotSecret(v, 'sizeof');
+            return this.evalSizeof(v);
+          }
         }
       }
 
@@ -1243,6 +1645,7 @@ export class ASTInterpreter {
 
       case 'PipeExpression': {
         const leftVal = await this.evalExpr(expr.left, env);
+        this.ppr.assertNotSecret(leftVal, 'pipe expression');
         if (expr.right.kind === 'CallExpression') {
           const args = [leftVal];
           for (const a of expr.right.args) args.push(await this.evalExpr(a, env));
@@ -1259,6 +1662,24 @@ export class ASTInterpreter {
       }
 
       case 'MemberExpression': {
+        if (expr.object.kind === 'SelfExpression') {
+          const selfObj = await this.evalExpr(expr.object, env);
+          const ownerSelf = env.has('__ppr_secret_self')
+            ? (env.get('__ppr_secret_self') as EjsInstance | null)
+            : null;
+          const ownerClass = env.has('__ppr_secret_class')
+            ? (env.get('__ppr_secret_class') as EjsClassDef | null)
+            : null;
+          if (ownerSelf && selfObj === ownerSelf && this.isSecretFieldOnClass(ownerSelf.classDef, expr.property, false)) {
+            return this.ppr.getClassField(this.secretClassVault, ownerSelf, expr.property);
+          }
+          if (
+            ownerClass?.staticSecretFields &&
+            Object.prototype.hasOwnProperty.call(ownerClass.staticSecretFields, expr.property)
+          ) {
+            return ownerClass.staticSecretFields[expr.property];
+          }
+        }
         const obj = await this.evalExpr(expr.object, env);
         if ((obj === null || obj === undefined) && expr.optional) return undefined;
         return this.readMember(obj, expr.property);
@@ -1267,6 +1688,8 @@ export class ASTInterpreter {
       case 'IndexExpression': {
         const obj = (await this.evalExpr(expr.object, env)) as Record<string, unknown>;
         const idx = await this.evalExpr(expr.index, env);
+        this.ppr.assertNotSecret(obj, 'index expression');
+        this.ppr.assertNotSecret(idx, 'index key');
         if (obj === null || obj === undefined) throw new Error('NullPointerError: Cannot index null');
         if (typeof obj === 'object' && obj.__ptrKind === 'ptr') {
           if (!obj.alive) throw new Error(`NullPointerError: Dereference of freed/null pointer '${obj.name}'`);
@@ -1324,13 +1747,16 @@ export class ASTInterpreter {
         }
         const provided: Record<string, unknown> = {};
         for (const f of expr.fields) {
-          provided[f.name] = await this.evalExpr(f.value, env);
+          const val = await this.evalExpr(f.value, env);
+          this.ppr.assertNotSecret(val, `struct field '${f.name}'`);
+          provided[f.name] = val;
         }
         return this.instantiateStruct(def, provided);
       }
 
       case 'MatchExpression': {
         const subject = await this.evalExpr(expr.subject, env);
+        this.ppr.assertNotSecret(subject, 'match expression');
         for (const arm of expr.arms) {
           const matchEnv = new Environment(env, 'match');
           if (this.matchPattern(arm.pattern, subject, matchEnv)) {
@@ -1419,9 +1845,18 @@ export class ASTInterpreter {
     }
     if (fn && typeof fn === 'object' && (fn as EjsCallable).__isEjsFn) {
       const callable = fn as EjsCallable;
+      for (const a of args) {
+        this.ppr.assertNotSecret(a, `call to '${callable.name}'`);
+      }
       const fnEnv = new Environment(callable.closure, `fn:${callable.name}`);
       if (callable.boundSelf !== undefined) {
         fnEnv.define('self', callable.boundSelf, false, 'self');
+        if ((callable.boundSelf as EjsInstance)?.__isEjsInstance) {
+          fnEnv.define('__ppr_secret_self', callable.boundSelf, false, 'internal');
+        }
+      }
+      if (callable.ownerClass) {
+        fnEnv.define('__ppr_secret_class', callable.ownerClass, false, 'internal');
       }
       if (callable.boundSuper !== undefined) {
         fnEnv.define('__superClass', callable.boundSuper, false, 'super');
@@ -1430,6 +1865,7 @@ export class ASTInterpreter {
         const p = callable.params[i];
         if (p.typeAnnotation?.isReference && argExprs?.[i] && callerEnv) {
           const lval = await this.resolveLValueRef(argExprs[i], callerEnv);
+          this.ppr.assertNotSecret(lval.getter(), `reference parameter '${p.name}'`);
           fnEnv.defineAlias(p.name, lval.getter, lval.setter, !p.typeAnnotation.isConst, 'param_ref');
           continue;
         }
@@ -1466,20 +1902,37 @@ export class ASTInterpreter {
 
   private async instantiateClass(classDef: EjsClassDef, args: unknown[], line: number): Promise<EjsInstance> {
     const fields: Record<string, unknown> = {};
+    const secretEntries: Record<string, { value: unknown; realm?: { realmName: string; grantToken: object } | string }> = {};
+    let hasSecretClass = false;
     const chain: EjsClassDef[] = [];
     let cur: EjsClassDef | null = classDef;
     while (cur) {
+      if (cur.decl.isSecretClass) hasSecretClass = true;
       chain.unshift(cur);
       cur = cur.superDef;
     }
     for (const c of chain) {
       for (const f of c.decl.fields) {
         if (!f.isStatic) {
-          fields[f.name] = f.initializer ? await this.evalExpr(f.initializer, c.closure) : undefined;
+          if (f.isSecret) {
+            const initVal = f.initializer ? await this.evalExpr(f.initializer, c.closure) : '';
+            this.ppr.assertNotSecret(initVal, `secret field '${c.name}.${f.name}'`);
+            secretEntries[f.name] = {
+              value: initVal,
+              realm: c.secretRealm ?? '__app__',
+            };
+          } else {
+            const val = f.initializer ? await this.evalExpr(f.initializer, c.closure) : undefined;
+            this.ppr.assertNotSecret(val, `field '${c.name}.${f.name}'`);
+            fields[f.name] = val;
+          }
         }
       }
     }
     const inst: EjsInstance = { __isEjsInstance: true, classDef, fields };
+    if (hasSecretClass || Object.keys(secretEntries).length > 0) {
+      this.ppr.initClassSecrets(this.secretClassVault, inst, secretEntries);
+    }
     const initFound = this.findMethod(classDef, 'init');
     if (initFound) {
       if (
@@ -1490,14 +1943,14 @@ export class ASTInterpreter {
         const parentInit = this.findMethod(classDef.superDef, 'init');
         if (parentInit) {
           await this.invokeCallableValue(
-            { ...parentInit.fn, boundSelf: inst, boundSuper: parentInit.owner.superDef },
+            { ...parentInit.fn, boundSelf: inst, boundSuper: parentInit.owner.superDef, ownerClass: parentInit.owner },
             [],
             line
           );
         }
       }
       await this.invokeCallableValue(
-        { ...initFound.fn, boundSelf: inst, boundSuper: initFound.owner.superDef },
+        { ...initFound.fn, boundSelf: inst, boundSuper: initFound.owner.superDef, ownerClass: initFound.owner },
         args,
         line
       );
@@ -1564,6 +2017,7 @@ export class ASTInterpreter {
             params: m.params,
             body: m.body,
             closure: cur.closure,
+            ownerClass: cur,
           },
         };
       }
@@ -1597,6 +2051,9 @@ export class ASTInterpreter {
     if (this.isBlockedProperty(prop)) {
       throw new Error(`SecurityError: Access to '${prop}' is blocked in sandbox`);
     }
+    if (this.ppr.isSecret(obj)) {
+      throw new Error('SecurityError: Direct property inspection or method access on a protected secret is forbidden.');
+    }
     if (obj === null || obj === undefined) throw new Error(`NullPointerError: Cannot read '.${prop}' of null`);
     if (typeof obj === 'object') {
       const o = obj as Record<string, unknown>;
@@ -1612,14 +2069,25 @@ export class ASTInterpreter {
       }
       if (o.__isEjsInstance) {
         const inst = obj as EjsInstance;
+        if (this.isSecretFieldOnClass(inst.classDef, prop, false)) {
+          throw new Error(
+            `SecurityError: Protected secret field '${prop}' of secret class '${inst.classDef.name}' cannot be accessed externally.`
+          );
+        }
         if (Object.prototype.hasOwnProperty.call(inst.fields, prop)) return inst.fields[prop];
         const found = this.findMethod(inst.classDef, prop);
-        if (found) return { ...found.fn, boundSelf: inst, boundSuper: found.owner.superDef };
+        if (found) return { ...found.fn, boundSelf: inst, boundSuper: found.owner.superDef, ownerClass: found.owner };
         return undefined;
       }
       if (o.__isEjsClass) {
-        return Object.prototype.hasOwnProperty.call((obj as EjsClassDef).staticProps, prop)
-          ? (obj as EjsClassDef).staticProps[prop]
+        const clsDef = obj as EjsClassDef;
+        if (clsDef.staticSecretFields && Object.prototype.hasOwnProperty.call(clsDef.staticSecretFields, prop)) {
+          throw new Error(
+            `SecurityError: Protected static secret '${clsDef.name}.${prop}' cannot be accessed externally.`
+          );
+        }
+        return Object.prototype.hasOwnProperty.call(clsDef.staticProps, prop)
+          ? clsDef.staticProps[prop]
           : undefined;
       }
       return Object.prototype.hasOwnProperty.call(o, prop) ? o[prop] : undefined;
@@ -1627,12 +2095,21 @@ export class ASTInterpreter {
     if (typeof obj === 'string' && prop === 'length') {
       return obj.length;
     }
+    if (obj instanceof EjsLinkedList) {
+      if (prop === 'length' || prop === 'size') return obj.size();
+      if (prop === 'head') return obj.peekFront();
+      if (prop === 'tail') return obj.peekBack();
+      if (prop === 'count') return obj.count;
+    }
     return undefined;
   }
 
   private async callObjectMethod(obj: unknown, method: string, args: unknown[], line: number): Promise<unknown> {
     if (this.isBlockedProperty(method)) {
       throw new Error(`SecurityError: Method '${method}()' is blocked in sandbox`);
+    }
+    if (this.ppr.isSecret(obj)) {
+      throw new Error('SecurityError: Direct method invocation on a protected secret is forbidden.');
     }
     if (obj === null || obj === undefined) throw new Error(`NullPointerError: Cannot call '.${method}()' on null`);
 
@@ -1648,7 +2125,11 @@ export class ASTInterpreter {
       const inst = obj as EjsInstance;
       const found = this.findMethod(inst.classDef, method);
       if (!found) throw new Error(`MethodError: '${inst.classDef.name}' has no method '${method}()'`);
-      return this.invokeCallableValue({ ...found.fn, boundSelf: inst, boundSuper: found.owner.superDef }, args, line);
+      return this.invokeCallableValue(
+        { ...found.fn, boundSelf: inst, boundSuper: found.owner.superDef, ownerClass: found.owner },
+        args,
+        line
+      );
     }
 
     if (typeof obj === 'object' && (obj as EjsClassDef).__isEjsClass) {
@@ -1659,12 +2140,12 @@ export class ASTInterpreter {
       throw new Error(`MethodError: Class '${clsDef.name}' has no static method '${method}()'`);
     }
 
-    if (obj instanceof EjsStack || obj instanceof EjsQueue) {
+    if (obj instanceof EjsStack || obj instanceof EjsQueue || obj instanceof EjsLinkedList) {
       const fn = (obj as unknown as Record<string, unknown>)[method];
       if (typeof fn === 'function') {
         return (fn as (...xs: unknown[]) => unknown).apply(obj, args);
       }
-      throw new Error(`MethodError: '${obj instanceof EjsStack ? 'Stack' : 'Queue'}' has no method '${method}()'`);
+      throw new Error(`MethodError: '${obj instanceof EjsStack ? 'Stack' : obj instanceof EjsQueue ? 'Queue' : 'LinkedList'}' has no method '${method}()'`);
     }
 
     if (obj instanceof Set) {
@@ -2021,31 +2502,36 @@ export class ASTInterpreter {
       case 'map': return {};
       case 'stack': return new EjsStack();
       case 'queue': return new EjsQueue();
+      case 'linkedlist': return new EjsLinkedList();
       case 'set': return new Set();
       default: return null;
     }
   }
 
   private isTruthy(v: unknown): boolean {
+    this.ppr.assertNotSecret(v, 'boolean condition');
     return Boolean(v);
   }
 
   private toIterable(x: unknown): unknown[] {
+    this.ppr.assertNotSecret(x, 'iteration');
     if (x === null || x === undefined) return [];
     if (Array.isArray(x)) return x;
     if (typeof x === 'string') return x.split('');
     if (x instanceof Set) return Array.from(x);
-    if (x instanceof EjsStack || x instanceof EjsQueue) return x.toArray();
+    if (x instanceof EjsStack || x instanceof EjsQueue || x instanceof EjsLinkedList) return x.toArray();
     if (typeof x === 'object') return Object.keys(x);
     return [];
   }
 
   private hasMember(container: unknown, item: unknown): boolean {
+    this.ppr.assertNotSecret(container, 'membership check');
+    this.ppr.assertNotSecret(item, 'membership check');
     if (container === null || container === undefined) return false;
     if (Array.isArray(container)) return container.includes(item);
     if (typeof container === 'string') return container.includes(String(item));
     if (container instanceof Set) return container.has(item);
-    if (container instanceof EjsStack || container instanceof EjsQueue) return container.contains(item);
+    if (container instanceof EjsStack || container instanceof EjsQueue || container instanceof EjsLinkedList) return container.contains(item);
     if (typeof container === 'object') return Object.prototype.hasOwnProperty.call(container, String(item));
     return false;
   }
@@ -2793,9 +3279,18 @@ export class ASTInterpreter {
         },
       },
       'stdlib/json': {
-        parse: (s: unknown) => JSON.parse(String(s)),
-        stringify: (v: unknown) => JSON.stringify(v),
-        pretty: (v: unknown) => JSON.stringify(v, null, 2),
+        parse: (s: unknown) => {
+          this.ppr.assertNotSecret(s, 'json.parse');
+          return JSON.parse(String(s));
+        },
+        stringify: (v: unknown) => {
+          this.ppr.assertNotSecret(v, 'json.stringify');
+          return JSON.stringify(v);
+        },
+        pretty: (v: unknown) => {
+          this.ppr.assertNotSecret(v, 'json.pretty');
+          return JSON.stringify(v, null, 2);
+        },
       },
       'stdlib/regex': {
         test: (p: string, t: string, f = '') => new RegExp(p, f).test(String(t)),
@@ -2803,23 +3298,8 @@ export class ASTInterpreter {
         matchAll: (p: string, t: string) => [...String(t).matchAll(new RegExp(p, 'g'))].map((m) => m[0]),
         replace: (p: string, t: string, r: string) => String(t).replace(new RegExp(p, 'g'), r),
       },
-      'stdlib/crypto': {
-        uuid: () =>
-          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? crypto.randomUUID()
-            : Math.random().toString(36).slice(2),
-        hash: (text: unknown) => {
-          let h = 2166136261;
-          const s = String(text);
-          for (let i = 0; i < s.length; i++) {
-            h ^= s.charCodeAt(i);
-            h = Math.imul(h, 16777619);
-          }
-          return (h >>> 0).toString(16).padStart(8, '0');
-        },
-        base64Encode: (s: unknown) => btoa(String(s)),
-        base64Decode: (s: unknown) => atob(String(s)),
-      },
+      'stdlib/crypto': env.get('crypto') as Record<string, unknown>,
+      'stdlib/auth': env.get('auth') as Record<string, unknown>,
       'stdlib/datetime': {
         now: () => new Date().toISOString(),
         today: () => new Date().toISOString().slice(0, 10),
@@ -2875,24 +3355,24 @@ export class ASTInterpreter {
 
     // Core I/O
     def('print', (...args: unknown[]) => {
-      const text = args.map(formatVal).join(' ');
+      const text = args.map((a) => this.formatUserValue(a, 'print')).join(' ');
       this.emitLog(text);
       return text;
     });
     def('println', (...args: unknown[]) => {
-      const text = args.map(formatVal).join(' ');
+      const text = args.map((a) => this.formatUserValue(a, 'println')).join(' ');
       this.emitLog(text);
       return text;
     });
     def('write', (...args: unknown[]) => {
-      const text = args.map(formatVal).join(' ');
+      const text = args.map((a) => this.formatUserValue(a, 'write')).join(' ');
       this.emitLog(text);
       return text;
     });
 
     // Browser Popups with Exact JavaScript Behavior
     def('alert', async (msg: unknown = '') => {
-      const text = msg === undefined ? '' : formatVal(msg);
+      const text = msg === undefined ? '' : this.formatUserValue(msg, 'alert');
       if (this.options.onAlert) {
         await this.options.onAlert(text);
       } else {
@@ -2902,7 +3382,7 @@ export class ASTInterpreter {
     });
 
     def('confirm', async (msg: unknown = '') => {
-      const text = msg === undefined ? '' : formatVal(msg);
+      const text = msg === undefined ? '' : this.formatUserValue(msg, 'confirm');
       if (this.stdinQueue.length > 0) {
         const val = String(this.stdinQueue.shift()).trim().toLowerCase();
         this.options.onEcho?.(text, val);
@@ -2916,8 +3396,8 @@ export class ASTInterpreter {
     });
 
     def('prompt', async (msg: unknown = '', defaultValue: unknown = '') => {
-      const text = msg === undefined ? '' : formatVal(msg);
-      const defVal = defaultValue === undefined || defaultValue === null ? '' : String(defaultValue);
+      const text = msg === undefined ? '' : this.formatUserValue(msg, 'prompt');
+      const defVal = defaultValue === undefined || defaultValue === null ? '' : this.formatUserValue(defaultValue, 'prompt');
       if (this.stdinQueue.length > 0) {
         const next = this.stdinQueue.shift();
         const res = next === undefined ? null : String(next);
@@ -2930,11 +3410,12 @@ export class ASTInterpreter {
       return await readInputRaw(text);
     });
 
-    def('input', (p = '') => readInputRaw(String(p)));
-    def('ask', (p = '') => readInputRaw(String(p)));
-    def('inputInt', async (p = '') => Number.parseInt((await readInputRaw(String(p))).trim(), 10));
-    def('inputFloat', async (p = '') => Number.parseFloat((await readInputRaw(String(p))).trim()));
+    def('input', (p = '') => readInputRaw(this.formatUserValue(p, 'input')));
+    def('ask', (p = '') => readInputRaw(this.formatUserValue(p, 'ask')));
+    def('inputInt', async (p = '') => Number.parseInt((await readInputRaw(this.formatUserValue(p, 'inputInt'))).trim(), 10));
+    def('inputFloat', async (p = '') => Number.parseFloat((await readInputRaw(this.formatUserValue(p, 'inputFloat'))).trim()));
     def('browser', (url: unknown) => {
+      this.ppr.assertNotSecret(url, 'browser');
       const raw = String(url ?? '').trim();
       let parsed: URL;
       try {
@@ -2950,7 +3431,7 @@ export class ASTInterpreter {
       return target;
     });
     def('copy', async (text: unknown) => {
-      const value = formatVal(text);
+      const value = this.formatUserValue(text, 'copy');
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         try { await navigator.clipboard.writeText(value); return true; } catch { /* ignore */ }
       }
@@ -2958,7 +3439,7 @@ export class ASTInterpreter {
       return false;
     });
     def('speak', (text: unknown) => {
-      const value = formatVal(text);
+      const value = this.formatUserValue(text, 'speak');
       this.emitLog(`[speak] ${value}`);
       return true;
     });
@@ -2998,20 +3479,22 @@ export class ASTInterpreter {
     });
 
     // Strings & Collections (18-34)
-    def('uppercase', (s: unknown) => String(s).toUpperCase());
-    def('upper', (s: unknown) => String(s).toUpperCase());
-    def('lowercase', (s: unknown) => String(s).toLowerCase());
-    def('lower', (s: unknown) => String(s).toLowerCase());
-    def('trim', (s: unknown) => String(s).trim());
-    def('split', (s: unknown, sep = ' ') => String(s).split(String(sep)));
-    def('join', (arr: unknown[], sep = ', ') => arr.join(String(sep)));
-    def('replace', (s: unknown, a: string, b: string) => String(s).split(a).join(b));
-    def('reverse', (x: unknown) => (typeof x === 'string' ? x.split('').reverse().join('') : [...(x as unknown[])].reverse()));
+    def('uppercase', (s: unknown) => { this.ppr.assertNotSecret(s, 'uppercase'); return String(s).toUpperCase(); });
+    def('upper', (s: unknown) => { this.ppr.assertNotSecret(s, 'upper'); return String(s).toUpperCase(); });
+    def('lowercase', (s: unknown) => { this.ppr.assertNotSecret(s, 'lowercase'); return String(s).toLowerCase(); });
+    def('lower', (s: unknown) => { this.ppr.assertNotSecret(s, 'lower'); return String(s).toLowerCase(); });
+    def('trim', (s: unknown) => { this.ppr.assertNotSecret(s, 'trim'); return String(s).trim(); });
+    def('split', (s: unknown, sep = ' ') => { this.ppr.assertNotSecret(s, 'split'); return String(s).split(String(sep)); });
+    def('join', (arr: unknown[], sep = ', ') => { this.ppr.assertNotSecret(arr, 'join'); return arr.join(String(sep)); });
+    def('replace', (s: unknown, a: string, b: string) => { this.ppr.assertNotSecret(s, 'replace'); return String(s).split(a).join(b); });
+    def('reverse', (x: unknown) => { this.ppr.assertNotSecret(x, 'reverse'); return (typeof x === 'string' ? x.split('').reverse().join('') : [...(x as unknown[])].reverse()); });
     def('ord', (ch: unknown) => {
+      this.ppr.assertNotSecret(ch, 'ord');
       const s = String(ch ?? '');
       return s.length > 0 ? s.charCodeAt(0) : -1;
     });
     def('chr', (code: unknown) => {
+      this.ppr.assertNotSecret(code, 'chr');
       const n = Math.trunc(Number(code));
       if (!Number.isFinite(n) || n < 0 || n > 0x10ffff) {
         throw new Error(`ValueError: chr() code point out of range: ${code}`);
@@ -3019,10 +3502,13 @@ export class ASTInterpreter {
       return String.fromCodePoint(n);
     });
     def('contains', (col: unknown, val: unknown) => this.hasMember(col, val));
-    def('length', (x: unknown) => (Array.isArray(x) || typeof x === 'string' ? x.length : typeof x === 'object' && x ? Object.keys(x).length : 0));
+    def('length', (x: unknown) => {
+      this.ppr.assertNotSecret(x, 'length');
+      return (Array.isArray(x) || typeof x === 'string' ? x.length : typeof x === 'object' && x ? Object.keys(x).length : 0);
+    });
     def('len', env.get('length'));
-    def('push', (col: unknown, val: unknown) => this.callObjectMethod(col, 'push', [val], 0));
-    def('append', (arr: unknown[], val: unknown) => { arr.push(val); return arr; });
+    def('push', (col: unknown, val: unknown) => { this.ppr.assertNotSecret(val, 'push'); return this.callObjectMethod(col, 'push', [val], 0); });
+    def('append', (arr: unknown[], val: unknown) => { this.ppr.assertNotSecret(val, 'append'); arr.push(val); return arr; });
     def('pop', (col: unknown) => this.callObjectMethod(col, 'pop', [], 0));
     def('remove', (col: unknown, val: unknown) => this.callObjectMethod(col, 'remove', [val], 0));
     def('sort', (arr: unknown[], desc = false) => this.smartSort(arr, Boolean(desc)));
@@ -3046,9 +3532,9 @@ export class ASTInterpreter {
     def('unique', (arr: unknown[]) => [...new Set(arr)]);
     def('first', (arr: unknown[]) => arr[0] ?? null);
     def('last', (arr: unknown[]) => arr[arr.length - 1] ?? null);
-    def('keys', (o: object) => Object.keys(o || {}));
-    def('values', (o: object) => Object.values(o || {}));
-    def('entries', (o: object) => Object.entries(o || {}));
+    def('keys', (o: object) => { this.ppr.assertNotSecret(o, 'keys'); return Object.keys(o || {}); });
+    def('values', (o: object) => { this.ppr.assertNotSecret(o, 'values'); return Object.values(o || {}); });
+    def('entries', (o: object) => { this.ppr.assertNotSecret(o, 'entries'); return Object.entries(o || {}); });
     def('sum', (arr: number[]) => arr.reduce((a, b) => a + b, 0));
     def('avg', (arr: number[]) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0));
     def('take', (arr: unknown[], n: number) => arr.slice(0, n));
@@ -3068,16 +3554,21 @@ export class ASTInterpreter {
     });
 
     // Math & Conversions
-    def('toInt', (x: unknown) => Number.parseInt(String(x), 10));
+    def('toInt', (x: unknown) => { this.ppr.assertNotSecret(x, 'toInt'); return Number.parseInt(String(x), 10); });
     def('int', env.get('toInt'));
-    def('toFloat', (x: unknown) => Number.parseFloat(String(x)));
+    def('toFloat', (x: unknown) => { this.ppr.assertNotSecret(x, 'toFloat'); return Number.parseFloat(String(x)); });
     def('float', env.get('toFloat'));
-    def('toStr', (x: unknown) => formatVal(x));
+    def('toStr', (x: unknown) => this.formatUserValue(x, 'toStr'));
     def('str', env.get('toStr'));
     def('toText', env.get('toStr'));
-    def('toBool', (x: unknown) => Boolean(x));
-    def('typeOf', (v: unknown) => (typeof v === 'string' ? 'text' : inferRuntimeType(v)));
-    def('assert', (c: unknown, m = 'Assertion failed') => { if (!c) throw new Error('AssertionError: ' + m); return true; });
+    def('toBool', (x: unknown) => { this.ppr.assertNotSecret(x, 'toBool'); return Boolean(x); });
+    def('typeOf', (v: unknown) => { this.ppr.assertNotSecret(v, 'typeOf'); return (typeof v === 'string' ? 'text' : inferRuntimeType(v)); });
+    def('assert', (c: unknown, m = 'Assertion failed') => {
+      this.ppr.assertNotSecret(c, 'assert');
+      this.ppr.assertNotSecret(m, 'assert');
+      if (!c) throw new Error('AssertionError: ' + m);
+      return true;
+    });
     def('abs', Math.abs);
     def('round', Math.round);
     def('floor', Math.floor);
@@ -3104,7 +3595,10 @@ export class ASTInterpreter {
       return out;
     });
     def('zip', (a: unknown[], b: unknown[]) => a.map((v, i) => [v, b[i] ?? null]));
-    def('deepClone', (v: unknown) => JSON.parse(JSON.stringify(v)));
+    def('deepClone', (v: unknown) => {
+      this.ppr.assertNotSecret(v, 'deepClone');
+      return JSON.parse(JSON.stringify(v));
+    });
     def('formatCurrency', (n: number, sym = '$') => `${sym}${Number(n).toFixed(2)}`);
     def('percent', (p: number, t: number) => (t === 0 ? '0%' : `${((p / t) * 100).toFixed(1)}%`));
 
@@ -3231,8 +3725,10 @@ export class ASTInterpreter {
       throw new Error(`FileNotFoundError: '${k}' does not exist`);
     });
     def('writeFile', (p: unknown, c: unknown = '') => {
+      this.ppr.assertNotSecret(p, 'writeFile');
+      this.ppr.assertNotSecret(c, 'writeFile');
       const k = normalizeVfsPath(p);
-      const data = formatVal(c);
+      const data = this.formatUserValue(c, 'writeFile');
       if (data.length > MAX_VFS_FILE_BYTES) {
         throw new Error(`SecurityError: VFS file size exceeds limit (${MAX_VFS_FILE_BYTES} chars)`);
       }
@@ -3251,15 +3747,20 @@ export class ASTInterpreter {
       return this.memoryVfs.delete(k);
     });
     def('download', (name: unknown, content: unknown = '') => {
+      this.ppr.assertNotSecret(name, 'download');
+      this.ppr.assertNotSecret(content, 'download');
       const rawBase = String(name ?? 'download.txt').replace(/\\/g, '/').split('/').pop() || 'download.txt';
       const safeName = rawBase.replace(/^\.+/, '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'download.txt';
-      this.emitLog(`[download] ${safeName} (${formatVal(content).length} bytes)`);
+      this.emitLog(`[download] ${safeName} (${this.formatUserValue(content, 'download').length} bytes)`);
       return true;
     });
 
     // Data Structures & Stack Library
     def('Stack', (init: unknown[] = []) => new EjsStack(init));
     def('Queue', (init: unknown[] = []) => new EjsQueue(init));
+    def('LinkedList', (init: unknown[] = []) => new EjsLinkedList(init));
+    def('SinglyLinkedList', (init: unknown[] = []) => new EjsLinkedList(init));
+    def('DoublyLinkedList', (init: unknown[] = []) => new EjsLinkedList(init));
     def('Dict', (init: Record<string, unknown> = {}) => {
       const out: Record<string, unknown> = {};
       if (init && typeof init === 'object') {
@@ -3341,6 +3842,8 @@ export class ASTInterpreter {
       lifo: (init: unknown[] = []) => new EjsStack(init),
       fifo: (init: unknown[] = []) => new EjsQueue(init),
       set: (init: unknown[] = []) => new Set(init),
+      linkedlist: (init: unknown[] = []) => new EjsLinkedList(init),
+      linkedList: (init: unknown[] = []) => new EjsLinkedList(init),
     });
 
     // Built-in Real-Time Persistent Database & Live Subscriptions
@@ -3362,10 +3865,22 @@ export class ASTInterpreter {
       rootDb?: RealTimeDatabase
     ): Record<string, unknown> => {
       const api: Record<string, unknown> = {
-        save: (table: string, rec: Record<string, unknown>) => targetDb.save(String(table), rec),
-        insert: (table: string, rec: Record<string, unknown>) => targetDb.save(String(table), rec),
-        saveMany: (table: string, recs: unknown[]) => targetDb.saveMany(String(table), recs),
-        insertMany: (table: string, recs: unknown[]) => targetDb.saveMany(String(table), recs),
+        save: (table: string, rec: Record<string, unknown>) => {
+          this.ppr.assertNotSecret(rec, 'db.save');
+          return targetDb.save(String(table), rec);
+        },
+        insert: (table: string, rec: Record<string, unknown>) => {
+          this.ppr.assertNotSecret(rec, 'db.insert');
+          return targetDb.save(String(table), rec);
+        },
+        saveMany: (table: string, recs: unknown[]) => {
+          this.ppr.assertNotSecret(recs, 'db.saveMany');
+          return targetDb.saveMany(String(table), recs);
+        },
+        insertMany: (table: string, recs: unknown[]) => {
+          this.ppr.assertNotSecret(recs, 'db.insertMany');
+          return targetDb.saveMany(String(table), recs);
+        },
         all: (table: string) => targetDb.all(String(table)),
         find: async (table: string, query?: unknown) => {
           if (typeof query === 'function' || (query && (query as EjsCallable).__isEjsFn)) {
@@ -3392,12 +3907,18 @@ export class ASTInterpreter {
         where: (table: string, field: string, op: string, val: unknown) =>
           targetDb.where(String(table), String(field), String(op), val),
         query: (table: string, opts?: QueryOptions) => targetDb.query(String(table), opts),
-        update: (table: string, id: unknown, patch: Record<string, unknown>) =>
-          targetDb.update(String(table), id, patch),
-        updateWhere: (table: string, filter: unknown, patch: Record<string, unknown>) =>
-          targetDb.updateWhere(String(table), filter, patch),
-        upsert: (table: string, query: unknown, record: unknown) =>
-          targetDb.upsert(String(table), query, record),
+        update: (table: string, id: unknown, patch: Record<string, unknown>) => {
+          this.ppr.assertNotSecret(patch, 'db.update');
+          return targetDb.update(String(table), id, patch);
+        },
+        updateWhere: (table: string, filter: unknown, patch: Record<string, unknown>) => {
+          this.ppr.assertNotSecret(patch, 'db.updateWhere');
+          return targetDb.updateWhere(String(table), filter, patch);
+        },
+        upsert: (table: string, query: unknown, record: unknown) => {
+          this.ppr.assertNotSecret(record, 'db.upsert');
+          return targetDb.upsert(String(table), query, record);
+        },
         delete: (table: string, id: unknown) => targetDb.delete(String(table), id),
         remove: (table: string, id: unknown) => targetDb.delete(String(table), id),
         deleteWhere: (table: string, filter: unknown) => targetDb.deleteWhere(String(table), filter),
@@ -3415,7 +3936,10 @@ export class ASTInterpreter {
           targetDb.max(String(table), String(field), filter),
         distinct: (table: string, field: string) => targetDb.distinct(String(table), String(field)),
         groupBy: (table: string, field: string) => targetDb.groupBy(String(table), String(field)),
-        seed: (table: string, recs: unknown[]) => targetDb.seed(String(table), recs),
+        seed: (table: string, recs: unknown[]) => {
+          this.ppr.assertNotSecret(recs, 'db.seed');
+          return targetDb.seed(String(table), recs);
+        },
         createIndex: (table: string, field: string) => targetDb.createIndex(String(table), String(field)),
         dropIndex: (table: string, field: string) => targetDb.dropIndex(String(table), String(field)),
         indexes: (table: string) => targetDb.indexes(String(table)),
@@ -3433,8 +3957,10 @@ export class ASTInterpreter {
         describe: (table: string) => targetDb.schema(String(table)),
         stats: () => targetDb.stats(),
         export: (table?: string) => targetDb.export(table ? String(table) : undefined),
-        import: (table: string, data: unknown, opts?: { mode?: 'replace' | 'append' }) =>
-          targetDb.import(String(table), data, opts),
+        import: (table: string, data: unknown, opts?: { mode?: 'replace' | 'append' }) => {
+          this.ppr.assertNotSecret(data, 'db.import');
+          return targetDb.import(String(table), data, opts);
+        },
       };
 
       if (rootDb) {
@@ -3466,12 +3992,114 @@ export class ASTInterpreter {
 
     def('db', createInterpretedDbApi(db, db));
 
+    def('crypto', Object.freeze({
+      uuid: () =>
+        typeof globalThis !== 'undefined' && typeof globalThis.crypto?.randomUUID === 'function'
+          ? globalThis.crypto.randomUUID()
+          : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+              const r = (Math.random() * 16) | 0;
+              return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+            }),
+      hash: (text: unknown) => {
+        this.ppr.assertNotSecret(text, 'crypto.hash');
+        let h = 2166136261;
+        const s = String(text);
+        for (let i = 0; i < s.length; i++) {
+          h ^= s.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return (h >>> 0).toString(16).padStart(8, '0');
+      },
+      base64Encode: (s: unknown) => {
+        this.ppr.assertNotSecret(s, 'crypto.base64Encode');
+        return btoa(String(s));
+      },
+      base64Decode: (s: unknown) => {
+        this.ppr.assertNotSecret(s, 'crypto.base64Decode');
+        return atob(String(s));
+      },
+      hmac: (secretHandle: unknown, data: unknown) => this.ppr.hmac(secretHandle, data),
+      signWithSecret: (secretHandle: unknown, payload: unknown) =>
+        this.ppr.signWithSecret(secretHandle, payload),
+      verifyWithSecret: (secretHandle: unknown, payload: unknown, signature: unknown) =>
+        this.ppr.verifyWithSecret(secretHandle, payload, signature),
+      encrypt: (secretHandle: unknown, plaintext: unknown) =>
+        this.ppr.encrypt(secretHandle, plaintext),
+      decrypt: (secretHandle: unknown, ciphertext: unknown) =>
+        this.ppr.decrypt(secretHandle, ciphertext),
+    }));
+
+    def('auth', Object.freeze({
+      createToken: (secretHandle: unknown, claims: Record<string, unknown> = {}) =>
+        this.ppr.createToken(secretHandle, claims),
+      verifyToken: (secretHandle: unknown, token: unknown) =>
+        this.ppr.verifyToken(secretHandle, token),
+    }));
+
     def('server', {
       get: (path: string, handler: unknown) => { this.routes.push({ method: 'GET', path: String(path), handler }); return true; },
       post: (path: string, handler: unknown) => { this.routes.push({ method: 'POST', path: String(path), handler }); return true; },
       route: (method: string, path: string, handler: unknown) => { this.routes.push({ method: String(method).toUpperCase(), path: String(path), handler }); return true; },
-      request: async (method: string, path: string, body: unknown = null) => {
-        const m = String(method).toUpperCase();
+      request: async (methodOrOpts: unknown, path?: unknown, body: unknown = null) => {
+        if (
+          methodOrOpts &&
+          typeof methodOrOpts === 'object' &&
+          !Array.isArray(methodOrOpts) &&
+          path === undefined
+        ) {
+          const opts = methodOrOpts as Record<string, unknown>;
+          this.ppr.assertNotSecret(opts.url, 'server.request(url)');
+          this.ppr.assertNotSecret(opts.method, 'server.request(method)');
+          this.ppr.assertNotSecret(opts.headers, 'server.request(headers)');
+          this.ppr.assertNotSecret(opts.body, 'server.request(body)');
+          this.ppr.assertNotSecret(opts.credentials, 'server.request(credentials)');
+          const rawUrl = String(opts.url ?? '').trim();
+          let parsed: URL;
+          try {
+            parsed = new URL(rawUrl);
+          } catch {
+            throw new Error(`SecurityError: Invalid server.request URL '${rawUrl}'`);
+          }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error(`SecurityError: Blocked server.request protocol '${parsed.protocol}'`);
+          }
+          if (parsed.username || parsed.password) {
+            throw new Error('SecurityError: Embedded URL credentials are blocked in server.request()');
+          }
+          if (!Object.prototype.hasOwnProperty.call(opts, 'authorization') || opts.authorization === undefined) {
+            throw new Error(
+              'SecurityError: Authorized server.request({ url, authorization }) requires a protected secret authorization handle.'
+            );
+          }
+          const rawAuth = this.ppr.revealForAuthorizedOp(opts.authorization, ['network'], parsed.toString());
+          const hostFetch =
+            typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
+              ? globalThis.fetch.bind(globalThis)
+              : null;
+          try {
+            return await this.networkManager.executeAuthorizedFetch(
+              hostFetch,
+              parsed.toString(),
+              {
+                method: opts.method !== undefined ? String(opts.method) : 'GET',
+                headers:
+                  opts.headers && typeof opts.headers === 'object'
+                    ? (opts.headers as Record<string, string>)
+                    : undefined,
+                body: opts.body,
+                credentials: opts.credentials as string | undefined,
+              },
+              rawAuth,
+              this.options.onAuthorizedRequest
+            );
+          } catch (err) {
+            throw new Error(this.ppr.scrubText(err instanceof Error ? err.message : String(err)));
+          }
+        }
+        this.ppr.assertNotSecret(methodOrOpts, 'server.request(method)');
+        this.ppr.assertNotSecret(path, 'server.request(path)');
+        this.ppr.assertNotSecret(body, 'server.request(body)');
+        const m = String(methodOrOpts).toUpperCase();
         const p = String(path);
         const found = this.routes.find((r) => r.method === m && r.path === p);
         if (!found) return { status: 404, body: { error: `Route ${m} ${p} not found` } };
@@ -3552,16 +4180,17 @@ export class ASTInterpreter {
     });
 
     // Pointer & C++ memory builtins
-    def('own', (v: unknown) => this.makeOwn(v));
-    def('share', (v: unknown) => this.makeShared(v));
-    def('drop', (p: unknown) => { this.dropPointer(p); return null; });
-    def('make_unique', (v: unknown) => this.makeUnique(v));
-    def('unique_ptr', (v: unknown) => this.makeUnique(v));
-    def('make_shared', (v: unknown) => this.makeShared(v));
-    def('shared_ptr', (v: unknown) => this.makeShared(v));
-    def('weak_ptr', (p: unknown) => this.makeWeak(p));
-    def('sizeof', (v: unknown) => this.evalSizeof(v));
+    def('own', (v: unknown) => { this.ppr.assertNotSecret(v, 'own'); return this.makeOwn(v); });
+    def('share', (v: unknown) => { this.ppr.assertNotSecret(v, 'share'); return this.makeShared(v); });
+    def('drop', (p: unknown) => { this.ppr.assertNotSecret(p, 'drop'); this.dropPointer(p); return null; });
+    def('make_unique', (v: unknown) => { this.ppr.assertNotSecret(v, 'make_unique'); return this.makeUnique(v); });
+    def('unique_ptr', (v: unknown) => { this.ppr.assertNotSecret(v, 'unique_ptr'); return this.makeUnique(v); });
+    def('make_shared', (v: unknown) => { this.ppr.assertNotSecret(v, 'make_shared'); return this.makeShared(v); });
+    def('shared_ptr', (v: unknown) => { this.ppr.assertNotSecret(v, 'shared_ptr'); return this.makeShared(v); });
+    def('weak_ptr', (p: unknown) => { this.ppr.assertNotSecret(p, 'weak_ptr'); return this.makeWeak(p); });
+    def('sizeof', (v: unknown) => { this.ppr.assertNotSecret(v, 'sizeof'); return this.evalSizeof(v); });
     def('addressOf', (v: unknown, n = 'addr') => {
+      this.ppr.assertNotSecret(v, 'addressOf');
       let box = v;
       const addr = this.nextHexAddr();
       return {
@@ -3579,6 +4208,7 @@ export class ASTInterpreter {
     def('browserLocation', () => this.getBrowserLocation());
     def('NULL', null);
     def('refCount', (p: unknown) => {
+      this.ppr.assertNotSecret(p, 'refCount');
       const ptr = p as Record<string, unknown> | null;
       if (!ptr) return 0;
       if (ptr.__ptrKind === 'shared') return ptr.refCount;

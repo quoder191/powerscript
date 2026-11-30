@@ -324,6 +324,201 @@ export class LinkedList {
     self.count = 0
   }
 
+  pub fn push(val: any) -> int {
+    return self.pushFront(val)
+  }
+
+  pub fn append(val: any) -> int {
+    return self.pushBack(val)
+  }
+
+  pub fn pop() -> any {
+    return self.popFront()
+  }
+
+  pub fn removeTail() -> any {
+    return self.popBack()
+  }
+
+  pub fn peek() -> any {
+    return self.peekFront()
+  }
+
+  pub fn get(idx: int) -> any {
+    return self.getAt(idx)
+  }
+
+  pub fn len() -> int {
+    return self.count
+  }
+
+  pub fn getLength() -> int {
+    return self.count
+  }
+
+  pub fn toArray() -> array {
+    var out = []
+    var cur = self.headNode
+    while cur != null {
+      out.push(cur.val)
+      cur = cur.nextNode
+    }
+    return out
+  }
+}
+
+export class DoublyLinkedList extends LinkedList {}
+
+// Singly-Linked List implementation with O(1) push/append and O(n) indexed operations
+export class SinglyLinkedList {
+  priv headNode: any
+  priv tailNode: any
+  priv count: int
+
+  init(initial: array = []) {
+    self.headNode = null
+    self.tailNode = null
+    self.count = 0
+    var i = 0
+    var n = len(initial)
+    while i < n {
+      self.append(initial[i])
+      i += 1
+    }
+  }
+
+  pub fn size() -> int { return self.count }
+  pub fn len() -> int { return self.count }
+  pub fn getLength() -> int { return self.count }
+  pub fn isEmpty() -> bool { return self.count == 0 }
+
+  pub fn push(val: any) -> int {
+    var node = { data: val, val: val, nextNode: self.headNode }
+    if self.headNode == null {
+      self.headNode = node
+      self.tailNode = node
+    } else {
+      self.headNode = node
+    }
+    self.count += 1
+    return self.count
+  }
+
+  pub fn append(val: any) -> int {
+    var node = { data: val, val: val, nextNode: null }
+    if self.headNode == null {
+      self.headNode = node
+      self.tailNode = node
+    } else {
+      self.tailNode.nextNode = node
+      self.tailNode = node
+    }
+    self.count += 1
+    return self.count
+  }
+
+  pub fn pop() -> any {
+    if self.headNode == null {
+      throw "Index out of bounds"
+    }
+    var val = self.headNode.val
+    self.headNode = self.headNode.nextNode
+    if self.headNode == null {
+      self.tailNode = null
+    }
+    self.count -= 1
+    return val
+  }
+
+  pub fn removeTail() -> any {
+    if self.headNode == null {
+      throw "Index out of bounds"
+    }
+    var currentTail = self.tailNode
+    if self.headNode == self.tailNode {
+      self.headNode = null
+      self.tailNode = null
+      self.count -= 1
+      return currentTail.val
+    }
+    var cur = self.headNode
+    while cur.nextNode != currentTail {
+      cur = cur.nextNode
+    }
+    self.tailNode = cur
+    self.tailNode.nextNode = null
+    self.count -= 1
+    return currentTail.val
+  }
+
+  pub fn get(idx: int) -> any {
+    if idx < 0 or idx >= self.count {
+      return null
+    }
+    var cur = self.headNode
+    var i = 0
+    while i < idx {
+      if cur.nextNode == null {
+        return null
+      }
+      cur = cur.nextNode
+      i += 1
+    }
+    return cur != null ? cur.val : null
+  }
+
+  pub fn insertAt(idx: int, val: any) -> int {
+    if idx < 0 or idx > self.count {
+      throw "Index out of bounds"
+    }
+    if idx == 0 {
+      return self.push(val)
+    }
+    if idx == self.count {
+      return self.append(val)
+    }
+    var newNode = { data: val, val: val, nextNode: null }
+    var cur = self.headNode
+    var i = 0
+    while i < idx - 1 {
+      cur = cur.nextNode
+      i += 1
+    }
+    newNode.nextNode = cur.nextNode
+    cur.nextNode = newNode
+    self.count += 1
+    return self.count
+  }
+
+  pub fn removeAt(idx: int) -> any {
+    if idx < 0 or idx >= self.count {
+      throw "Index out of bounds"
+    }
+    if idx == 0 {
+      return self.pop()
+    }
+    if idx == self.count - 1 {
+      return self.removeTail()
+    }
+    var prev = null
+    var cur = self.headNode
+    var i = 0
+    while i < idx {
+      prev = cur
+      cur = cur.nextNode
+      i += 1
+    }
+    prev.nextNode = cur.nextNode
+    self.count -= 1
+    return cur.val
+  }
+
+  pub fn clear() -> void {
+    self.headNode = null
+    self.tailNode = null
+    self.count = 0
+  }
+
   pub fn toArray() -> array {
     var out = []
     var cur = self.headNode

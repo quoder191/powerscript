@@ -771,4 +771,99 @@ export fn shuffleArray(arr: array) -> array {
   }
   return out
 }
+
+// Linear Search returning index of first match or -1. Time: O(n).
+export fn linearSearch(arr: array, target: any, cmp: any = null) -> int {
+  var n = len(arr)
+  var i = 0
+  while i < n {
+    if callCmp(cmp, arr[i], target) == 0 {
+      return i
+    }
+    i += 1
+  }
+  return -1
+}
+
+// Sentinel Linear Search placing a stopper at the end. Time: O(n), Space: O(1).
+export fn sentinelSearch(arr: array, target: any, cmp: any = null) -> int {
+  var n = len(arr)
+  if n == 0 {
+    return -1
+  }
+  var work = cloneArray(arr)
+  var last = work[n - 1]
+  work[n - 1] = target
+  var i = 0
+  while callCmp(cmp, work[i], target) != 0 {
+    i += 1
+  }
+  work[n - 1] = last
+  if i < n - 1 or callCmp(cmp, work[n - 1], target) == 0 {
+    return i
+  }
+  return -1
+}
+
+// Min Swaps to Sort: finds the minimum number of element swaps required to sort an array. Time: O(n log n).
+export fn minSwapsToSort(arr: array) -> int {
+  var n = len(arr)
+  if n <= 1 {
+    return 0
+  }
+  var sorted = quickSort(arr)
+  var visited = []
+  var i = 0
+  while i < n {
+    visited.push(false)
+    i += 1
+  }
+  var swaps = 0
+  var j = 0
+  while j < n {
+    if visited[j] or arr[j] == sorted[j] {
+      j += 1
+      continue
+    }
+    var cycleSize = 0
+    var cur = j
+    while not visited[cur] {
+      visited[cur] = true
+      var nextIdx = 0
+      while nextIdx < n {
+        if arr[nextIdx] == sorted[cur] and not visited[nextIdx] {
+          break
+        }
+        nextIdx += 1
+      }
+      if nextIdx >= n {
+        nextIdx = 0
+        while nextIdx < n {
+          if arr[nextIdx] == sorted[cur] {
+            break
+          }
+          nextIdx += 1
+        }
+      }
+      cur = nextIdx
+      cycleSize += 1
+    }
+    if cycleSize > 1 {
+      swaps += cycleSize - 1
+    }
+    j += 1
+  }
+  return swaps
+}
+
+// Bogo Sort: randomly shuffles an array until sorted (with safety iteration bound).
+export fn bogoSort(arr: array, maxIterations: int = 1000) -> array {
+  var out = cloneArray(arr)
+  var iters = 0
+  while not isSorted(out) and iters < maxIterations {
+    out = shuffleArray(out)
+    iters += 1
+  }
+  return out
+}
 `;

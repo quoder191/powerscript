@@ -497,16 +497,57 @@ function parseArgumentList(p: Parser): ExpressionNode[] {
   p.skipNewlines();
 
   if (!p.check(TokenType.RightParen)) {
+    let namedEntries: MapEntryNode[] | null = null;
+    let namedStartLine = p.peek().line;
+    let namedStartCol = p.peek().column;
+
     do {
       const startPos = p.getPosition();
       p.skipNewlines();
       if (p.check(TokenType.RightParen)) break;
-      args.push(parseExpression(p));
+
+      if (p.check(TokenType.Identifier) && p.checkNext(TokenType.Colon)) {
+        const keyTok = p.advance();
+        p.consume(TokenType.Colon, "Expected ':' after named argument name.");
+        p.skipNewlines();
+        const val = parseExpression(p);
+        if (!namedEntries) {
+          namedEntries = [];
+          namedStartLine = keyTok.line;
+          namedStartCol = keyTok.column;
+        }
+        namedEntries.push({
+          key: {
+            kind: 'Literal',
+            literalType: 'str',
+            value: keyTok.lexeme,
+            line: keyTok.line,
+            column: keyTok.column,
+          },
+          value: val,
+        });
+      } else {
+        if (namedEntries) {
+          throw p.error(p.peek(), 'Positional arguments cannot follow named arguments.');
+        }
+        args.push(parseExpression(p));
+      }
+
       p.skipNewlines();
       if (p.getPosition() === startPos && !p.isAtEnd()) {
         throw p.error(p.peek(), `Unexpected token '${p.peek().lexeme || p.peek().type}' in arguments.`);
       }
     } while (p.match(TokenType.Comma));
+
+    if (namedEntries) {
+      args.push({
+        kind: 'MapLiteral',
+        entries: namedEntries,
+        isNamedArgs: true,
+        line: namedStartLine,
+        column: namedStartCol,
+      });
+    }
   }
 
   p.skipNewlines();

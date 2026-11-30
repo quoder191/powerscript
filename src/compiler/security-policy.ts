@@ -1062,4 +1062,191 @@ export class NetworkPolicyManager {
       readBoundedText
     );
   }
+
+  async executeAuthorizedFetch(
+    hostFetch: typeof fetch | null,
+    rawUrl: string,
+    rawOptions:
+      | {
+          method?: string;
+          headers?: Record<string, string>;
+          body?: unknown;
+          credentials?: string;
+        }
+      | undefined,
+    authHeaderValue: string,
+    onAuthorizedRequest?: (req: {
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      body?: unknown;
+    }) => Promise<unknown> | unknown
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    statusText: string;
+    url: string;
+    headers: Record<string, string>;
+    data: unknown;
+    body: string;
+  }> {
+    const opts =
+      rawOptions && typeof rawOptions === 'object'
+        ? rawOptions
+        : {};
+    const method = typeof opts.method === 'string' && opts.method.trim()
+      ? opts.method.trim().toUpperCase()
+      : 'GET';
+    const ALLOWED_AUTHORIZED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
+    if (!ALLOWED_AUTHORIZED_METHODS.has(method)) {
+      throw new Error(`SecurityError: HTTP method '${method}' is blocked for server.request().`);
+    }
+    if ((method === 'GET' || method === 'HEAD') && opts.body !== undefined && opts.body !== null) {
+      throw new Error(`SecurityError: Request body is not allowed with HTTP '${method}'.`);
+    }
+
+    // Reuse all SSRF, protocol, URL-credential, IP/DNS, domain, cookie, and user-header checks
+    const validation = this.validateFetchCall(
+      rawUrl,
+      {
+        method: this.policy.allowedMethods.includes(method) ? method : 'GET',
+        headers: opts.headers,
+        credentials: opts.credentials,
+      },
+      true
+    );
+    if (!validation.ok) {
+      throw new Error(validation.reason);
+    }
+
+    const baseHeaders: Record<string, string> = {
+      ...((validation.sanitizedInit.headers as Record<string, string>) ?? {}),
+    };
+    const formattedAuth = /^(Bearer|Basic|Token|ApiKey)\s+/i.test(authHeaderValue)
+      ? authHeaderValue
+      : `Bearer ${authHeaderValue}`;
+    baseHeaders['Authorization'] = formattedAuth;
+
+    let serializedBody: string | undefined;
+    if (opts.body !== undefined && opts.body !== null && method !== 'GET' && method !== 'HEAD') {
+      serializedBody = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+      if (!Object.keys(baseHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        baseHeaders['Content-Type'] = 'application/json';
+      }
+    }
+
+    if (typeof onAuthorizedRequest === 'function') {
+      const custom = await onAuthorizedRequest({
+        url: validation.url,
+        method,
+        headers: baseHeaders,
+        body: opts.body,
+      });
+      if (custom && typeof custom === 'object') {
+        const c = custom as Record<string, unknown>;
+        const status = typeof c.status === 'number' ? c.status : 200;
+        const ok = typeof c.ok === 'boolean' ? c.ok : status >= 200 && status < 300;
+        const bodyText =
+          typeof c.body === 'string'
+            ? c.body
+            : c.data !== undefined
+              ? JSON.stringify(c.data)
+              : JSON.stringify(c);
+        return {
+          ok,
+          status,
+          statusText: typeof c.statusText === 'string' ? c.statusText : ok ? 'OK' : 'Error',
+          url: validation.url,
+          headers: (c.headers as Record<string, string>) ?? {},
+          data: c.data !== undefined ? c.data : c,
+          body: bodyText,
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        url: validation.url,
+        headers: {},
+        data: custom,
+        body: typeof custom === 'string' ? custom : JSON.stringify(custom ?? null),
+      };
+    }
+
+    const sanitizedInit: RequestInit = {
+      ...validation.sanitizedInit,
+      method,
+      headers: baseHeaders,
+      ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+    };
+
+    let response: Response;
+    const nodeMods = getNodeNetworkBuiltins();
+    if (nodeMods) {
+      response = await this.executeNodeDnsPinnedFetch(nodeMods, validation.url, sanitizedInit);
+    } else if (hostFetch) {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer =
+        controller && this.policy.timeoutMs > 0
+          ? setTimeout(() => controller.abort(), this.policy.timeoutMs)
+          : null;
+      try {
+        const rawRes = await hostFetch(validation.url, {
+          ...sanitizedInit,
+          signal: controller?.signal,
+        });
+        if (this.policy.maxRedirects === 0 && rawRes.status >= 300 && rawRes.status < 400) {
+          throw new Error(`SecurityError: HTTP redirect (${rawRes.status}) blocked by SSRF policy.`);
+        }
+        const safeHeaders = new Headers();
+        const blockedHeaderSet = new Set(this.policy.blockedHeaders.map((h) => h.toLowerCase()));
+        rawRes.headers?.forEach?.((val, key) => {
+          const lower = key.toLowerCase();
+          if (!blockedHeaderSet.has(lower) && !lower.includes('cookie')) {
+            safeHeaders.set(key, val);
+          }
+        });
+        const maxBytes = this.policy.maxResponseBytes;
+        const txt = await rawRes.text();
+        if (new TextEncoder().encode(txt).byteLength > maxBytes) {
+          throw new Error(`SecurityError: Response text exceeded policy byte limit (${maxBytes} bytes)`);
+        }
+        response = this.buildSafeResponse(
+          rawRes.status,
+          rawRes.statusText,
+          rawRes.url || validation.url,
+          Array.from(safeHeaders.entries()),
+          async () => txt
+        );
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } else {
+      throw new Error('SandboxError: Network transport is unavailable for authorized request.');
+    }
+
+    const bodyText = await response.text();
+    const resHeaders: Record<string, string> = {};
+    response.headers.forEach((v, k) => {
+      resHeaders[k] = v;
+    });
+    let parsedData: unknown = bodyText;
+    const ctype = (response.headers.get('content-type') || '').toLowerCase();
+    if (ctype.includes('application/json') || bodyText.trim().startsWith('{') || bodyText.trim().startsWith('[')) {
+      try {
+        parsedData = bodyText.trim() ? JSON.parse(bodyText) : null;
+      } catch {
+        parsedData = bodyText;
+      }
+    }
+    return {
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText,
+      url: response.url,
+      headers: resHeaders,
+      data: parsedData,
+      body: bodyText,
+    };
+  }
 }

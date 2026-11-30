@@ -18,6 +18,7 @@ import { runComponentRenderTests } from './components.render.test.tsx';
 import { runRealtimeDatabaseTests } from './database.realtime.test.ts';
 import { runServerDatabaseTests } from './database.server.test.ts';
 import { runBrutalEdgeCompilerTests } from './brutal.edge.test.ts';
+import { runPrivateRealmsTests } from './private-realms.test.ts';
 
 export interface SuiteSummary {
   suite: string;
@@ -54,6 +55,7 @@ export async function runAllPowerScriptTests(): Promise<{
     { name: 'UI Component Rendering', fn: runComponentRenderTests },
     { name: 'Language & AST Security', fn: runAdversarialSecurityTests },
     { name: 'Server & OS Sandbox Security', fn: runServerAdversarialTests },
+    { name: 'PowerScript Private Realms (PPR)', fn: runPrivateRealmsTests },
   ];
 
   for (const s of suites) {

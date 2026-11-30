@@ -1,11 +1,13 @@
 export const CORE_STDLIB_SOURCE = `
   const toInt = (x) => {
+    pprEngine.assertNotSecret(x, "toInt()");
     const n = typeof x === "boolean" ? (x ? 1 : 0) : Number.parseInt(String(x).trim(), 10);
     if (Number.isNaN(n)) throw new Error(\`TypeError: Cannot convert '\${x}' to int\`);
     return n;
   };
 
   const toFloat = (x) => {
+    pprEngine.assertNotSecret(x, "toFloat()");
     const n = typeof x === "boolean" ? (x ? 1 : 0) : Number.parseFloat(String(x).trim());
     if (Number.isNaN(n)) throw new Error(\`TypeError: Cannot convert '\${x}' to float\`);
     return n;
@@ -32,18 +34,31 @@ export const CORE_STDLIB_SOURCE = `
   };
 
   const hasMember = (container, item) => {
+    pprEngine.assertNotSecret(container, "in");
+    pprEngine.assertNotSecret(item, "in");
     if (container === null || container === undefined) return false;
     if (Array.isArray(container) || typeof container === "string") return container.includes(item);
     if (container instanceof Set) return container.has(item);
-    if (container instanceof Stack || container instanceof Queue) return container.contains(item);
+    if (
+      container instanceof Stack ||
+      container instanceof Queue ||
+      (typeof LinkedList !== "undefined" && container instanceof LinkedList) ||
+      (typeof SinglyLinkedList !== "undefined" && container instanceof SinglyLinkedList)
+    ) return container.contains(item);
     if (typeof container === "object") return Object.prototype.hasOwnProperty.call(container, item);
     return false;
   };
 
   const getLength = (x) => {
+    pprEngine.assertNotSecret(x, "len()");
     if (x === null || x === undefined) return 0;
     if (Array.isArray(x) || typeof x === "string") return x.length;
-    if (x instanceof Stack || x instanceof Queue) return x.len();
+    if (
+      x instanceof Stack ||
+      x instanceof Queue ||
+      (typeof LinkedList !== "undefined" && x instanceof LinkedList) ||
+      (typeof SinglyLinkedList !== "undefined" && x instanceof SinglyLinkedList)
+    ) return x.len();
     if (x instanceof Set || x instanceof Map) return x.size;
     if (typeof x === "object") return Object.keys(x).length;
     return 0;
@@ -56,11 +71,13 @@ export const CORE_STDLIB_SOURCE = `
   };
 
   const ord = (ch) => {
+    pprEngine.assertNotSecret(ch, "ord()");
     const s = String(ch ?? "");
     return s.length > 0 ? s.charCodeAt(0) : -1;
   };
 
   const chr = (code) => {
+    pprEngine.assertNotSecret(code, "chr()");
     const n = Math.trunc(Number(code));
     if (!Number.isFinite(n) || n < 0 || n > 0x10ffff) {
       throw new Error(\`ValueError: chr() code point out of range: \${code}\`);

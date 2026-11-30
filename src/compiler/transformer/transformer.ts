@@ -137,6 +137,12 @@ const STDLIB_RETURN_TYPES: Record<string, string> = {
   Dict: 'dict',
   Stack: 'stack',
   Queue: 'queue',
+  LinkedList: 'linkedlist',
+  linkedlist: 'linkedlist',
+  SinglyLinkedList: 'linkedlist',
+  singlylinkedlist: 'linkedlist',
+  DoublyLinkedList: 'linkedlist',
+  doublylinkedlist: 'linkedlist',
   Set: 'set',
   button: 'GuiElement',
   text: 'GuiElement',
@@ -544,6 +550,15 @@ export class Transformer {
           body: this.transformBlock(stmt.body, true),
         };
 
+      case 'PrivateRealmDeclaration':
+        this.pushScope();
+        const realmBody = this.transformBlock(stmt.body, false);
+        this.popScope();
+        return {
+          ...stmt,
+          body: realmBody,
+        };
+
       case 'ExpressionStatement': {
         const expr = stmt.expression;
         // Auto-declare bare assignments like `items = [1, 2, 3]` in the current scope
@@ -774,6 +789,8 @@ export class Transformer {
     }));
 
     const methods = stmt.methods.map((method) => {
+      const prevFn = this.currentFunctionName;
+      this.currentFunctionName = `${stmt.name}.${method.name}`;
       this.pushScope();
       const params = method.params.map((param) => {
         const defaultValue = param.defaultValue
@@ -797,6 +814,7 @@ export class Transformer {
       });
       const body = this.transformBlock(method.body, false);
       this.popScope();
+      this.currentFunctionName = prevFn;
       return { ...method, params, body };
     });
 
@@ -1087,10 +1105,11 @@ export class Transformer {
           }
         } else if (
           expr.callee.kind === 'MemberExpression' &&
-          expr.callee.object.kind === 'Identifier' &&
-          ((expr.callee.object.name === 'server' && expr.callee.property === 'request') ||
-            (expr.callee.object.name === 'http' &&
-              (expr.callee.property === 'get' || expr.callee.property === 'post')))
+          ((expr.callee.object.kind === 'Identifier' &&
+            ((expr.callee.object.name === 'server' && expr.callee.property === 'request') ||
+              (expr.callee.object.name === 'http' &&
+                (expr.callee.property === 'get' || expr.callee.property === 'post')))) ||
+            Array.from(this.asyncFunctions).some((fn) => fn.endsWith(`.${expr.callee.kind === 'MemberExpression' ? expr.callee.property : ''}`)))
         ) {
           if (this.currentFunctionName) {
             this.asyncFunctions.add(this.currentFunctionName);
@@ -1484,6 +1503,7 @@ export class Transformer {
         case 'BlockStatement':
           return stmt.statements.some(visitStmt);
         case 'ScopeStatement':
+        case 'PrivateRealmDeclaration':
           return visitStmt(stmt.body);
         case 'IfStatement':
           return (

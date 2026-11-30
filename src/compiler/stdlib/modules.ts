@@ -144,6 +144,7 @@ export const MODULES_STDLIB_SOURCE = `
 
   const assertModSerializable = (val, seen = new WeakSet(), path = "record") => {
     if (val === null || val === undefined) return;
+    pprEngine.assertNotSecret(val, "db." + path);
     const t = typeof val;
     if (t === "string" || t === "number" || t === "boolean") return;
     if (t === "function" || t === "symbol" || t === "bigint") {
@@ -1117,8 +1118,59 @@ export const MODULES_STDLIB_SOURCE = `
     get: (path, handler) => registerRouteSafe("GET", path, handler),
     post: (path, handler) => registerRouteSafe("POST", path, handler),
     route: (method, path, handler) => registerRouteSafe(method, path, handler),
-    request: (method, path, body = null) => {
-      const m = String(method).toUpperCase();
+    request: (methodOrOpts, path, body = null) => {
+      if (methodOrOpts && typeof methodOrOpts === "object" && !Array.isArray(methodOrOpts) && path === undefined) {
+        const opts = methodOrOpts;
+        pprEngine.assertNotSecret(opts.url, "server.request(url)");
+        pprEngine.assertNotSecret(opts.method, "server.request(method)");
+        pprEngine.assertNotSecret(opts.headers, "server.request(headers)");
+        pprEngine.assertNotSecret(opts.body, "server.request(body)");
+        pprEngine.assertNotSecret(opts.credentials, "server.request(credentials)");
+        const rawUrl = String(opts.url ?? "").trim();
+        let parsed;
+        try {
+          parsed = new URL(rawUrl);
+        } catch {
+          return Promise.reject(new Error(\`SecurityError: Invalid server.request URL '\${rawUrl}'\`));
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return Promise.reject(new Error(\`SecurityError: Blocked server.request protocol '\${parsed.protocol}'\`));
+        }
+        if (parsed.username || parsed.password) {
+          return Promise.reject(new Error("SecurityError: Embedded URL credentials are blocked in server.request()"));
+        }
+        if (!Object.prototype.hasOwnProperty.call(opts, "authorization") || opts.authorization === undefined) {
+          return Promise.reject(new Error("SecurityError: Authorized server.request({ url, authorization }) requires a protected secret authorization handle."));
+        }
+        let rawAuth;
+        try {
+          rawAuth = pprEngine.revealForAuthorizedOp(opts.authorization, ["network"], parsed.toString());
+        } catch (err) {
+          return Promise.reject(pprEngine.scrubError(err));
+        }
+        const authFetchFn = typeof __ejs_host_authorized_fetch === "function" ? __ejs_host_authorized_fetch : null;
+        if (!authFetchFn) {
+          return Promise.reject(new Error("SecurityError: Authorized outbound server.request() is unavailable in this execution environment."));
+        }
+        return Promise.resolve(
+          authFetchFn(
+            parsed.toString(),
+            {
+              method: opts.method !== undefined ? String(opts.method) : "GET",
+              headers: opts.headers && typeof opts.headers === "object" ? opts.headers : undefined,
+              body: opts.body,
+              credentials: opts.credentials,
+            },
+            rawAuth
+          )
+        ).catch((err) => {
+          throw pprEngine.scrubError(err);
+        });
+      }
+      pprEngine.assertNotSecret(methodOrOpts, "server.request(method)");
+      pprEngine.assertNotSecret(path, "server.request(path)");
+      pprEngine.assertNotSecret(body, "server.request(body)");
+      const m = String(methodOrOpts).toUpperCase();
       const p = String(path);
       const route = registeredRoutes.find((r) => r.method === m && r.path === p);
       if (!route) {
@@ -1280,6 +1332,51 @@ export const MODULES_STDLIB_SOURCE = `
     uninstall: (name) => installedPackages.delete(String(name)),
   });
 
+  const __hostWebCrypto = (() => {
+    try {
+      return typeof globalThis !== "undefined" && globalThis.crypto ? globalThis.crypto : null;
+    } catch {
+      return null;
+    }
+  })();
+  const cryptoLib = Object.freeze({
+    uuid: () =>
+      __hostWebCrypto && typeof __hostWebCrypto.randomUUID === "function"
+        ? __hostWebCrypto.randomUUID()
+        : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+            const r = (Math.random() * 16) | 0;
+            return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+          }),
+    hash: (text) => {
+      pprEngine.assertNotSecret(text, "crypto.hash");
+      let h = 2166136261;
+      const s = String(text);
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(16).padStart(8, "0");
+    },
+    base64Encode: (s) => {
+      pprEngine.assertNotSecret(s, "crypto.base64Encode");
+      return btoa(String(s));
+    },
+    base64Decode: (s) => {
+      pprEngine.assertNotSecret(s, "crypto.base64Decode");
+      return atob(String(s));
+    },
+    hmac: (secretHandle, data) => pprEngine.hmac(secretHandle, data),
+    signWithSecret: (secretHandle, payload) => pprEngine.signWithSecret(secretHandle, payload),
+    verifyWithSecret: (secretHandle, payload, signature) => pprEngine.verifyWithSecret(secretHandle, payload, signature),
+    encrypt: (secretHandle, plaintext) => pprEngine.encrypt(secretHandle, plaintext),
+    decrypt: (secretHandle, ciphertext) => pprEngine.decrypt(secretHandle, ciphertext),
+  });
+
+  const authLib = Object.freeze({
+    createToken: (secretHandle, claims = {}) => pprEngine.createToken(secretHandle, claims),
+    verifyToken: (secretHandle, token) => pprEngine.verifyToken(secretHandle, token),
+  });
+
   const BUILTIN_MODULES = Object.freeze({
     "stdlib/math": Object.freeze({
       PI: Math.PI,
@@ -1329,9 +1426,18 @@ export const MODULES_STDLIB_SOURCE = `
       },
     }),
     "stdlib/json": Object.freeze({
-      parse: (s) => JSON.parse(String(s)),
-      stringify: (v) => JSON.stringify(v),
-      pretty: (v) => JSON.stringify(v, null, 2),
+      parse: (s) => {
+        pprEngine.assertNotSecret(s, "json.parse");
+        return JSON.parse(String(s));
+      },
+      stringify: (v) => {
+        pprEngine.assertNotSecret(v, "json.stringify");
+        return JSON.stringify(v);
+      },
+      pretty: (v) => {
+        pprEngine.assertNotSecret(v, "json.pretty");
+        return JSON.stringify(v, null, 2);
+      },
     }),
     "stdlib/regex": Object.freeze({
       test: (pattern, text, flags = "") => new RegExp(pattern, flags).test(String(text)),
@@ -1339,26 +1445,8 @@ export const MODULES_STDLIB_SOURCE = `
       matchAll: (pattern, text) => [...String(text).matchAll(new RegExp(pattern, "g"))].map((m) => m[0]),
       replace: (pattern, text, replacement) => String(text).replace(new RegExp(pattern, "g"), replacement),
     }),
-    "stdlib/crypto": Object.freeze({
-      uuid: () =>
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-              const r = (Math.random() * 16) | 0;
-              return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
-            }),
-      hash: (text) => {
-        let h = 2166136261;
-        const s = String(text);
-        for (let i = 0; i < s.length; i++) {
-          h ^= s.charCodeAt(i);
-          h = Math.imul(h, 16777619);
-        }
-        return (h >>> 0).toString(16).padStart(8, "0");
-      },
-      base64Encode: (s) => btoa(String(s)),
-      base64Decode: (s) => atob(String(s)),
-    }),
+    "stdlib/crypto": cryptoLib,
+    "stdlib/auth": authLib,
     "stdlib/datetime": Object.freeze({
       now: () => new Date().toISOString(),
       today: getCurrentDate,

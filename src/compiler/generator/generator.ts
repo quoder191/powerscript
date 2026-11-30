@@ -9,6 +9,7 @@ import {
   ImportStatementNode,
   MatchArmNode,
   ParamNode,
+  PrivateRealmDeclarationNode,
   ProgramNode,
   StatementNode,
   StructDeclarationNode,
@@ -72,6 +73,7 @@ export class Generator {
   private readonly indentSize: number;
   private readonly includeRuntime: boolean;
   private readonly asyncFunctions: Set<string>;
+  private readonly asyncMethodNames: Set<string>;
   private readonly interactiveAsync: boolean;
   private readonly minify: boolean;
   private readonly refFunctionParams: Record<string, boolean[]>;
@@ -79,6 +81,16 @@ export class Generator {
   private readonly resolvedImports: Record<string, ResolvedImportInfo>;
   private readonly mappings: SourceMapping[] = [];
   private readonly scopeRefStack: Array<Map<string, boolean>> = [new Map()];
+  private readonly localNamesStack: Array<Set<string>> = [new Set()];
+  private readonly realmGrantStack: string[] = [];
+  private currentSecretClass: {
+    name: string;
+    vaultVar: string;
+    staticVaultVar: string;
+    instanceSecrets: Set<string>;
+    staticSecrets: Set<string>;
+    inStaticMethod: boolean;
+  } | null = null;
   private indentLevel = 0;
   private tempCounter = 0;
 
@@ -86,6 +98,13 @@ export class Generator {
     this.includeRuntime = options.includeRuntime ?? true;
     this.indentSize = options.indentSize ?? 2;
     this.asyncFunctions = new Set(options.asyncFunctions ?? []);
+    this.asyncMethodNames = new Set<string>();
+    for (const fn of this.asyncFunctions) {
+      const dotIdx = fn.indexOf('.');
+      if (dotIdx !== -1) {
+        this.asyncMethodNames.add(fn.slice(dotIdx + 1));
+      }
+    }
     this.interactiveAsync = options.interactiveAsync ?? false;
     this.minify = options.minify ?? false;
     this.refFunctionParams = options.refFunctionParams ?? {};
@@ -95,16 +114,26 @@ export class Generator {
 
   private pushRefScope(): void {
     this.scopeRefStack.push(new Map());
+    this.localNamesStack.push(new Set());
   }
 
   private popRefScope(): void {
     if (this.scopeRefStack.length > 1) {
       this.scopeRefStack.pop();
+      this.localNamesStack.pop();
     }
   }
 
   private setScopeRef(name: string, isRef: boolean): void {
     this.scopeRefStack[this.scopeRefStack.length - 1].set(name, isRef);
+    this.localNamesStack[this.localNamesStack.length - 1].add(name);
+  }
+
+  private isLocalBound(name: string): boolean {
+    for (let i = this.localNamesStack.length - 1; i >= 0; i--) {
+      if (this.localNamesStack[i].has(name)) return true;
+    }
+    return false;
   }
 
   private isRefVar(name: string): boolean {
@@ -274,6 +303,8 @@ export class Generator {
         return '__ejs.Queue()';
       case 'set':
         return '__ejs.Set()';
+      case 'linkedlist':
+        return '__ejs.LinkedList()';
       default:
         return 'null';
     }
@@ -326,6 +357,15 @@ export class Generator {
 
   private emitVarDeclaration(stmt: VarDeclarationNode): string {
     const pad = this.indent();
+    if (stmt.isSecret) {
+      this.setScopeRef(stmt.name, false);
+      const realmArg =
+        this.realmGrantStack.length > 0
+          ? this.realmGrantStack[this.realmGrantStack.length - 1]
+          : '"__app__"';
+      const initExpr = stmt.initializer ? this.emitExpression(stmt.initializer) : '""';
+      return `${pad}const ${stmt.name} = __ejs.__ppr.createSecret(${initExpr}, ${realmArg}, ${JSON.stringify(stmt.name)});`;
+    }
     const keyword = stmt.mutable ? 'let' : 'const';
     if (stmt.pointerMode === 'cpp_ref') {
       const refInit = stmt.initializer
@@ -449,13 +489,20 @@ export class Generator {
         return fnCode;
       }
 
-      case 'ClassDeclaration':
+      case 'ClassDeclaration': {
+        const forceEsmExport = Boolean(allowDirectExport && stmt.isExported && this.moduleSyntax === 'esm');
+        const clsCode = this.emitClassDecl(stmt, forceEsmExport);
+        if (forceEsmExport) return clsCode;
         return this.wrapDirectExport(
-          this.emitClassDecl(stmt),
+          clsCode,
           [stmt.name],
           Boolean(allowDirectExport && stmt.isExported),
           pad
         );
+      }
+
+      case 'PrivateRealmDeclaration':
+        return this.emitPrivateRealmDecl(stmt);
 
       case 'StructDeclaration':
         return this.wrapDirectExport(
@@ -683,7 +730,7 @@ export class Generator {
             return `${pad}export default ${this.emitFunctionDecl(stmt.declaration, false).trimStart()}`;
           }
           if (stmt.declaration.kind === 'ClassDeclaration') {
-            return `${pad}export default ${this.emitClassDecl(stmt.declaration).trimStart()}`;
+            return this.emitClassDecl(stmt.declaration, false, true);
           }
           const inner = this.emitStatement(stmt.declaration, false);
           const declName = this.getDeclExportName(stmt.declaration);
@@ -692,10 +739,12 @@ export class Generator {
       }
 
       if (stmt.declaration) {
+        if (stmt.declaration.kind === 'ClassDeclaration') {
+          return this.emitClassDecl(stmt.declaration, true);
+        }
         const inner = this.emitStatement(stmt.declaration, false);
         if (
           stmt.declaration.kind === 'VarDeclaration' ||
-          stmt.declaration.kind === 'ClassDeclaration' ||
           stmt.declaration.kind === 'StructDeclaration' ||
           stmt.declaration.kind === 'EnumDeclaration'
         ) {
@@ -853,21 +902,120 @@ export class Generator {
     return `${pad}${prefix}${asyncKw}function ${fn.name}(${params}) ${blockCode}`;
   }
 
-  private emitClassDecl(cls: ClassDeclarationNode): string {
+  private emitPrivateRealmDecl(stmt: PrivateRealmDeclarationNode): string {
+    const pad = this.indent();
+    const realmGrantVar = this.nextTemp('__ppr_realm');
+    const capsJson = JSON.stringify(stmt.capabilities ?? []);
+    const originsJson = stmt.allowedOrigins ? JSON.stringify(stmt.allowedOrigins) : 'null';
+
+    this.realmGrantStack.push(realmGrantVar);
+    this.pushRefScope();
+    this.indentLevel += 2;
+    const bodyCode = this.emitStatements(stmt.body.statements);
+    this.indentLevel -= 2;
+    this.popRefScope();
+    this.realmGrantStack.pop();
+
+    const needsAsync = this.interactiveAsync && bodyCode.includes('(await ');
+    const openFn = needsAsync ? `(await (async () => {` : `(() => {`;
+    const innerPad = `${pad}  `;
+    const bodySection = bodyCode ? `${bodyCode}\n` : '';
+    return [
+      `${pad}// private realm ${stmt.name}`,
+      `${pad}${openFn}`,
+      `${innerPad}const ${realmGrantVar} = __ejs.__ppr.enterRealm(${JSON.stringify(stmt.name)}, ${capsJson}, ${originsJson});`,
+      `${innerPad}try {`,
+      `${bodySection}${innerPad}} finally {`,
+      `${innerPad}  __ejs.__ppr.destroyRealm(${realmGrantVar});`,
+      `${innerPad}}`,
+      `${pad}})();`,
+    ].join('\n');
+  }
+
+  private emitClassDecl(
+    cls: ClassDeclarationNode,
+    forceEsmExport = false,
+    forceEsmDefault = false
+  ): string {
     const pad = this.indent();
     const ext = cls.superClass ? ` extends ${cls.superClass}` : '';
-    const lines: string[] = [`${pad}class ${cls.name}${ext} {`];
+    const prefixLines: string[] = [];
+
+    const realmArg =
+      this.realmGrantStack.length > 0
+        ? this.realmGrantStack[this.realmGrantStack.length - 1]
+        : '"__app__"';
+
+    const instanceSecretFields = cls.fields.filter((f) => f.isSecret && !f.isStatic);
+    const staticSecretFields = cls.fields.filter((f) => f.isSecret && f.isStatic);
+    const vaultVar = cls.isSecretClass ? this.nextTemp(`__ppr_vault_${cls.name}`) : '';
+    const staticVaultVar = cls.isSecretClass ? this.nextTemp(`__ppr_static_${cls.name}`) : '';
+
+    if (cls.isSecretClass) {
+      prefixLines.push(`${pad}const ${vaultVar} = new WeakMap();`);
+      if (staticSecretFields.length > 0) {
+        const entries = staticSecretFields
+          .map((f) => {
+            const init = f.initializer ? this.emitExpression(f.initializer) : '""';
+            return `${JSON.stringify(f.name)}: __ejs.__ppr.createSecret(${init}, ${realmArg}, ${JSON.stringify(f.name)})`;
+          })
+          .join(', ');
+        prefixLines.push(`${pad}const ${staticVaultVar} = Object.freeze({ ${entries} });`);
+      } else {
+        prefixLines.push(`${pad}const ${staticVaultVar} = Object.freeze({});`);
+      }
+    }
+
+    const exportPrefix = forceEsmDefault ? 'export default ' : forceEsmExport ? 'export ' : '';
+    const lines: string[] = [...prefixLines, `${pad}${exportPrefix}class ${cls.name}${ext} {`];
     this.indentLevel++;
 
     const innerPad = this.indent();
     for (const field of cls.fields) {
+      if (field.isSecret || cls.isSecretClass && field.isSecret) continue;
       if (!field.initializer && !field.isStatic) continue;
       const staticKw = field.isStatic ? 'static ' : '';
       const init = field.initializer ? ` = ${this.emitExpression(field.initializer)}` : '';
       lines.push(`${innerPad}${staticKw}${field.name}${init};`);
     }
 
+    const prevSecretClass = this.currentSecretClass;
+    if (cls.isSecretClass) {
+      this.currentSecretClass = {
+        name: cls.name,
+        vaultVar,
+        staticVaultVar,
+        instanceSecrets: new Set(instanceSecretFields.map((f) => f.name)),
+        staticSecrets: new Set(staticSecretFields.map((f) => f.name)),
+        inStaticMethod: false,
+      };
+    }
+
+    const buildSecretInitStatement = (indentStr: string): string => {
+      if (!cls.isSecretClass) return '';
+      const secretSpecs = instanceSecretFields
+        .map((f) => {
+          const init = f.initializer ? this.emitExpression(f.initializer) : '""';
+          return `${JSON.stringify(f.name)}: { value: ${init}, realm: ${realmArg} }`;
+        })
+        .join(', ');
+      return `${indentStr}__ejs.__ppr.initClassSecrets(${vaultVar}, this, { ${secretSpecs} });`;
+    };
+
+    const hasExplicitCtor = cls.methods.some((m) => m.isConstructor);
+    if (cls.isSecretClass && !hasExplicitCtor) {
+      lines.push(`${innerPad}constructor() {`);
+      if (cls.superClass) {
+        lines.push(`${innerPad}  super(...arguments);`);
+      }
+      lines.push(buildSecretInitStatement(`${innerPad}  `));
+      lines.push(`${innerPad}}`);
+    }
+
     for (const method of cls.methods) {
+      if (this.currentSecretClass) {
+        this.currentSecretClass.inStaticMethod = Boolean(method.isStatic);
+      }
       this.pushRefScope();
       for (const p of method.params) {
         this.setScopeRef(p.name, Boolean(p.typeAnnotation?.isReference));
@@ -878,19 +1026,33 @@ export class Generator {
       let blockCode = this.emitInlineBlock(method.body, false);
       if (method.isConstructor && cls.superClass && !this.hasSuperCall(method.body)) {
         if (blockCode === '{}') {
-          blockCode = '{ super(); }';
+          blockCode = `{\n${innerPad}  super();\n${innerPad}}`;
         } else {
           blockCode = blockCode.replace(/^\{\n?/, `{\n${innerPad}  super();\n`);
         }
       }
+      if (method.isConstructor && cls.isSecretClass) {
+        const initCall = buildSecretInitStatement(`${innerPad}  `);
+        if (blockCode === '{}') {
+          blockCode = `{\n${initCall}\n${innerPad}}`;
+        } else if (cls.superClass) {
+          // Place secret initialization immediately after super(...) call
+          blockCode = blockCode.replace(/(super\([^)]*\);\s*\n?)/, `$1${initCall}\n`);
+        } else {
+          blockCode = blockCode.replace(/^\{\n?/, `{\n${initCall}\n`);
+        }
+      }
       this.popRefScope();
       const asyncKw =
-        this.interactiveAsync && !method.isConstructor && blockCode.includes('(await ')
+        this.interactiveAsync &&
+        !method.isConstructor &&
+        (this.asyncFunctions.has(`${cls.name}.${method.name}`) || blockCode.includes('(await '))
           ? 'async '
           : '';
       lines.push(`${innerPad}${staticKw}${asyncKw}${methodName}(${params}) ${blockCode}`);
     }
 
+    this.currentSecretClass = prevSecretClass;
     this.indentLevel--;
     lines.push(`${pad}}`);
     return lines.join('\n');
@@ -1000,6 +1162,14 @@ export class Generator {
   private emitExpression(expr: ExpressionNode): string {
     switch (expr.kind) {
       case 'Identifier':
+        if (this.currentSecretClass && !this.isLocalBound(expr.name)) {
+          if (!this.currentSecretClass.inStaticMethod && this.currentSecretClass.instanceSecrets.has(expr.name)) {
+            return `__ejs.__ppr.getClassField(${this.currentSecretClass.vaultVar}, this, ${JSON.stringify(expr.name)})`;
+          }
+          if (this.currentSecretClass.staticSecrets.has(expr.name)) {
+            return `${this.currentSecretClass.staticVaultVar}[${JSON.stringify(expr.name)}]`;
+          }
+        }
         return this.isRefVar(expr.name) ? `${expr.name}.get()` : expr.name;
 
       case 'SelfExpression':
@@ -1127,17 +1297,22 @@ export class Generator {
             expr.callee.object.kind === 'SuperExpression' ||
             expr.callee.object.kind === 'SelfExpression'
           ) {
-            return `${this.emitExpression(expr.callee)}(${argsList})`;
+            const callStr = `${this.emitExpression(expr.callee)}(${argsList})`;
+            if (this.interactiveAsync && this.asyncMethodNames.has(expr.callee.property)) {
+              return `(await ${callStr})`;
+            }
+            return callStr;
           }
           const objExpr = this.emitExpression(expr.callee.object);
           const methodLit = JSON.stringify(expr.callee.property);
           const callStr = `__ejs.call(${objExpr}, ${methodLit}, [${argsList}], ${expr.callee.optional})`;
           if (
             this.interactiveAsync &&
-            expr.callee.object.kind === 'Identifier' &&
-            ((expr.callee.object.name === 'server' && expr.callee.property === 'request') ||
-              (expr.callee.object.name === 'http' &&
-                (expr.callee.property === 'get' || expr.callee.property === 'post')))
+            (this.asyncMethodNames.has(expr.callee.property) ||
+              (expr.callee.object.kind === 'Identifier' &&
+                ((expr.callee.object.name === 'server' && expr.callee.property === 'request') ||
+                  (expr.callee.object.name === 'http' &&
+                    (expr.callee.property === 'get' || expr.callee.property === 'post')))))
           ) {
             return `(await ${callStr})`;
           }
@@ -1160,6 +1335,22 @@ export class Generator {
       }
 
       case 'MemberExpression': {
+        if (
+          this.currentSecretClass &&
+          expr.object.kind === 'SelfExpression' &&
+          !this.currentSecretClass.inStaticMethod &&
+          this.currentSecretClass.instanceSecrets.has(expr.property)
+        ) {
+          return `__ejs.__ppr.getClassField(${this.currentSecretClass.vaultVar}, this, ${JSON.stringify(expr.property)})`;
+        }
+        if (
+          this.currentSecretClass &&
+          (expr.object.kind === 'SelfExpression' ||
+            (expr.object.kind === 'Identifier' && expr.object.name === this.currentSecretClass.name)) &&
+          this.currentSecretClass.staticSecrets.has(expr.property)
+        ) {
+          return `${this.currentSecretClass.staticVaultVar}[${JSON.stringify(expr.property)}]`;
+        }
         const sep = expr.optional ? '?.' : '.';
         return `${this.emitExpression(expr.object)}${sep}${expr.property}`;
       }

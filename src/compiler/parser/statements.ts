@@ -13,6 +13,7 @@ import {
   ImportStatementNode,
   MultiVarDeclarationNode,
   PointerMode,
+  PrivateRealmDeclarationNode,
   RepeatStatementNode,
   StatementNode,
   StructDeclarationNode,
@@ -27,6 +28,29 @@ import { BUILTIN_TYPES } from '../lexer/keywords.ts';
 import { TokenType } from '../lexer/tokens.ts';
 import type { Parser } from './parser.ts';
 
+function isContextualKeyword(p: Parser, lexeme: string, offset = 0): boolean {
+  const tok = p.peekTokenAt(offset);
+  return tok.type === TokenType.Identifier && tok.lexeme === lexeme;
+}
+
+function looksLikePrivateRealm(p: Parser): boolean {
+  const first = p.peek();
+  const isPrivTok = first.type === TokenType.Priv || (first.type === TokenType.Identifier && first.lexeme === 'private');
+  return isPrivTok && isContextualKeyword(p, 'realm', 1);
+}
+
+function looksLikeSecretClass(p: Parser): boolean {
+  return isContextualKeyword(p, 'secret', 0) && p.peekTokenAt(1).type === TokenType.Class;
+}
+
+function looksLikeSecretVarDecl(p: Parser): boolean {
+  if (!isContextualKeyword(p, 'secret', 0)) return false;
+  const nameTok = p.peekTokenAt(1);
+  if (nameTok.type !== TokenType.Identifier) return false;
+  const afterName = p.peekTokenAt(2).type;
+  return afterName === TokenType.Assign || afterName === TokenType.Colon;
+}
+
 export function parseDeclaration(p: Parser): StatementNode | null {
   p.skipSeparators();
   if (p.isAtEnd() || p.check(TokenType.Dedent) || p.check(TokenType.RightBrace)) return null;
@@ -39,8 +63,22 @@ export function parseDeclaration(p: Parser): StatementNode | null {
     return parseExportDeclaration(p);
   }
 
+  if (looksLikePrivateRealm(p)) {
+    return parsePrivateRealmDeclaration(p, false);
+  }
+
+  if (looksLikeSecretClass(p)) {
+    p.advance(); // consume 'secret'
+    p.consume(TokenType.Class, "Expected 'class' after 'secret'.");
+    return parseClassDeclaration(p, true);
+  }
+
+  if (looksLikeSecretVarDecl(p)) {
+    return parseSecretVarDeclaration(p, false);
+  }
+
   if (p.match(TokenType.Class)) {
-    return parseClassDeclaration(p);
+    return parseClassDeclaration(p, false);
   }
   if (p.match(TokenType.Struct)) {
     return parseStructDeclaration(p);
@@ -366,8 +404,21 @@ function parseExportDeclaration(p: Parser): StatementNode {
         column: start.column,
       } satisfies ExportDeclarationNode;
     }
+    if (looksLikeSecretClass(p)) {
+      p.advance();
+      p.consume(TokenType.Class, "Expected 'class' after 'secret'.");
+      const clsDecl = parseClassDeclaration(p, true);
+      clsDecl.isExported = true;
+      return {
+        kind: 'ExportDeclaration',
+        isDefault: true,
+        declaration: clsDecl,
+        line: start.line,
+        column: start.column,
+      } satisfies ExportDeclarationNode;
+    }
     if (p.match(TokenType.Class)) {
-      const clsDecl = parseClassDeclaration(p);
+      const clsDecl = parseClassDeclaration(p, false);
       clsDecl.isExported = true;
       return {
         kind: 'ExportDeclaration',
@@ -451,12 +502,25 @@ function parseExportDeclaration(p: Parser): StatementNode {
     } satisfies ExportDeclarationNode;
   }
 
-  // export fn / class / struct / enum / trait / let / var / const / typed / bare assignment
+  // export private realm / secret class / secret / fn / class / struct / enum / trait / let / var / const
+  if (looksLikePrivateRealm(p)) {
+    return parsePrivateRealmDeclaration(p, true);
+  }
+  if (looksLikeSecretClass(p)) {
+    p.advance();
+    p.consume(TokenType.Class, "Expected 'class' after 'secret'.");
+    const cls = parseClassDeclaration(p, true);
+    cls.isExported = true;
+    return cls;
+  }
+  if (looksLikeSecretVarDecl(p)) {
+    return parseSecretVarDeclaration(p, true);
+  }
   if (p.match(TokenType.Fn)) {
     return parseFunctionDeclaration(p, true);
   }
   if (p.match(TokenType.Class)) {
-    const cls = parseClassDeclaration(p);
+    const cls = parseClassDeclaration(p, false);
     cls.isExported = true;
     return cls;
   }
@@ -517,6 +581,109 @@ function parseExportDeclaration(p: Parser): StatementNode {
   }
 
   throw p.error(p.peek(), `Unexpected token '${p.peek().lexeme || p.peek().type}' after 'export'.`);
+}
+
+function parseSecretVarDeclaration(p: Parser, isExported: boolean): VarDeclarationNode {
+  const secretTok = p.advance(); // consume 'secret'
+  const nameToken = p.consume(TokenType.Identifier, "Expected secret variable name after 'secret'.");
+
+  let typeAnnotation: TypeAnnotationNode | undefined;
+  if (p.match(TokenType.Colon)) {
+    typeAnnotation = p.parseTypeAnnotation();
+  }
+
+  p.consume(TokenType.Assign, `Secret '${nameToken.lexeme}' must be initialized upon declaration.`);
+  p.skipNewlines();
+  const initializer = p.parseExpr();
+  p.consumeStatementEnd();
+
+  return {
+    kind: 'VarDeclaration',
+    mutable: false,
+    isSecret: true,
+    isExported: isExported || undefined,
+    name: nameToken.lexeme,
+    typeAnnotation,
+    initializer,
+    line: secretTok.line,
+    column: secretTok.column,
+  };
+}
+
+function parsePrivateRealmDeclaration(p: Parser, isExported: boolean): PrivateRealmDeclarationNode {
+  const startTok = p.advance(); // consume 'private' or 'priv'
+  p.consume(TokenType.Identifier, "Expected 'realm' after 'private'.");
+  const nameToken = p.consume(TokenType.Identifier, "Expected realm name after 'private realm'.");
+
+  let capabilities: string[] | undefined;
+  let allowedOrigins: string[] | undefined;
+
+  if (
+    p.check(TokenType.Identifier) &&
+    (p.peek().lexeme === 'allow' || p.peek().lexeme === 'grants' || p.peek().lexeme === 'capabilities')
+  ) {
+    p.advance();
+    capabilities = [];
+    const origins: string[] = [];
+
+    const parseCapabilityEntry = () => {
+      const capTok = p.consume(TokenType.Identifier, 'Expected capability name (auth, encrypt, sign, network).');
+      capabilities!.push(capTok.lexeme);
+      if (p.match(TokenType.LeftParen)) {
+        if (!p.check(TokenType.RightParen)) {
+          if (p.match(TokenType.LeftBracket)) {
+            if (!p.check(TokenType.RightBracket)) {
+              do {
+                const originTok = p.consume(TokenType.StringLiteral, 'Expected URL/origin string.');
+                origins.push(String(originTok.literal ?? ''));
+              } while (p.match(TokenType.Comma));
+            }
+            p.consume(TokenType.RightBracket, "Expected ']' after origin list.");
+          } else {
+            do {
+              const originTok = p.consume(TokenType.StringLiteral, 'Expected URL/origin string.');
+              origins.push(String(originTok.literal ?? ''));
+            } while (p.match(TokenType.Comma));
+          }
+        }
+        p.consume(TokenType.RightParen, "Expected ')' after capability arguments.");
+      }
+    };
+
+    if (p.match(TokenType.LeftBracket)) {
+      p.skipNewlines();
+      if (!p.check(TokenType.RightBracket)) {
+        do {
+          p.skipNewlines();
+          if (p.check(TokenType.RightBracket)) break;
+          parseCapabilityEntry();
+          p.skipNewlines();
+        } while (p.match(TokenType.Comma));
+      }
+      p.consume(TokenType.RightBracket, "Expected ']' after capability list.");
+    } else {
+      do {
+        parseCapabilityEntry();
+      } while (p.match(TokenType.Comma));
+    }
+
+    if (origins.length > 0) {
+      allowedOrigins = origins;
+    }
+  }
+
+  p.skipNewlines();
+  const body = parseBlockStatement(p, `private realm '${nameToken.lexeme}'`);
+  return {
+    kind: 'PrivateRealmDeclaration',
+    name: nameToken.lexeme,
+    capabilities,
+    allowedOrigins,
+    body,
+    isExported: isExported || undefined,
+    line: startTok.line,
+    column: startTok.column,
+  };
 }
 
 function parseVarOrMultiVarDeclaration(
@@ -803,7 +970,44 @@ function parseFunctionDeclaration(p: Parser, isExported: boolean): FunctionDecla
   };
 }
 
-function parseClassDeclaration(p: Parser): ClassDeclarationNode {
+function looksLikeTextVisibilityModifier(p: Parser): boolean {
+  const cur = p.peek();
+  if (
+    cur.type !== TokenType.Identifier ||
+    (cur.lexeme !== 'public' && cur.lexeme !== 'private' && cur.lexeme !== 'protected')
+  ) {
+    return false;
+  }
+  const next = p.peekTokenAt(1);
+  if (
+    next.type === TokenType.Fn ||
+    next.type === TokenType.Init ||
+    next.type === TokenType.Static ||
+    next.type === TokenType.Override ||
+    next.type === TokenType.Let ||
+    next.type === TokenType.Var ||
+    next.type === TokenType.Const ||
+    next.type === TokenType.Pub ||
+    next.type === TokenType.Priv ||
+    next.type === TokenType.Prot
+  ) {
+    return true;
+  }
+  if (next.type === TokenType.Identifier) {
+    const third = p.peekTokenAt(2).type;
+    if (next.lexeme === 'secret') return true;
+    return (
+      third === TokenType.LeftParen ||
+      third === TokenType.Colon ||
+      third === TokenType.Assign ||
+      third === TokenType.Identifier ||
+      third === TokenType.Less
+    );
+  }
+  return false;
+}
+
+function parseClassDeclaration(p: Parser, isSecretClass = false): ClassDeclarationNode {
   const start = p.previous();
   const nameToken = p.consume(TokenType.Identifier, 'Expected class name.');
   const genericParams = p.parseGenericParams();
@@ -848,6 +1052,10 @@ function parseClassDeclaration(p: Parser): ClassDeclarationNode {
       if (p.match(TokenType.Pub)) visibility = 'pub';
       else if (p.match(TokenType.Priv)) visibility = 'priv';
       else if (p.match(TokenType.Prot)) visibility = 'prot';
+      else if (looksLikeTextVisibilityModifier(p)) {
+        const modTok = p.advance();
+        visibility = modTok.lexeme === 'private' ? 'priv' : modTok.lexeme === 'protected' ? 'prot' : 'pub';
+      }
       else if (p.match(TokenType.Override)) isOverride = true;
       else if (p.match(TokenType.Static)) isStatic = true;
       else break;
@@ -878,11 +1086,28 @@ function parseClassDeclaration(p: Parser): ClassDeclarationNode {
         line: memberStart.line,
         column: memberStart.column,
       });
-    } else if (p.match(TokenType.Fn)) {
-      const mName = p.match(TokenType.Init)
+    } else if (looksLikeSecretVarDecl(p)) {
+      const secretDecl = parseSecretVarDeclaration(p, false);
+      fields.push({
+        kind: 'ClassField',
+        visibility: 'priv',
+        isStatic,
+        isSecret: true,
+        name: secretDecl.name,
+        typeAnnotation: secretDecl.typeAnnotation,
+        initializer: secretDecl.initializer,
+        line: memberStart.line,
+        column: memberStart.column,
+      });
+    } else if (
+      p.match(TokenType.Fn) ||
+      (p.check(TokenType.Identifier) && p.checkNext(TokenType.LeftParen))
+    ) {
+      const hadFn = p.previous().type === TokenType.Fn;
+      const mName = hadFn && p.match(TokenType.Init)
         ? p.previous()
         : p.consume(TokenType.Identifier, 'Expected method name.');
-      const isCtor = mName.type === TokenType.Init;
+      const isCtor = mName.type === TokenType.Init || mName.lexeme === 'init';
       p.consume(TokenType.LeftParen, "Expected '(' after method name.");
       const params = p.parseParamList();
       let returnType: TypeAnnotationNode | undefined;
@@ -992,6 +1217,7 @@ function parseClassDeclaration(p: Parser): ClassDeclarationNode {
     traits,
     fields,
     methods,
+    isSecretClass: isSecretClass || undefined,
     line: start.line,
     column: start.column,
   };

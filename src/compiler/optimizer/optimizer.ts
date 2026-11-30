@@ -142,7 +142,8 @@ export class ASTOptimizer {
           s.kind === 'FunctionDeclaration' ||
           s.kind === 'ClassDeclaration' ||
           s.kind === 'StructDeclaration' ||
-          s.kind === 'EnumDeclaration'
+          s.kind === 'EnumDeclaration' ||
+          s.kind === 'PrivateRealmDeclaration'
       );
       if (hasDecl) {
         return [{ kind: 'BlockStatement', statements: stmts, line, column }];
@@ -192,6 +193,7 @@ export class ASTOptimizer {
   private optimizeStatement(stmt: StatementNode): StatementNode {
     switch (stmt.kind) {
       case 'VarDeclaration':
+        if (stmt.isSecret) return stmt;
         return {
           ...stmt,
           initializer: stmt.initializer ? this.optimizeExpression(stmt.initializer) : undefined,
@@ -331,6 +333,12 @@ export class ASTOptimizer {
         };
 
       case 'ScopeStatement':
+        return {
+          ...stmt,
+          body: this.optimizeBlock(stmt.body),
+        };
+
+      case 'PrivateRealmDeclaration':
         return {
           ...stmt,
           body: this.optimizeBlock(stmt.body),
@@ -758,6 +766,7 @@ export class ASTOptimizer {
         break;
       case 'LoopStatement':
       case 'ScopeStatement':
+      case 'PrivateRealmDeclaration':
         this.collectIdentifierRefsInStmt(stmt.body, out);
         break;
       case 'RepeatStatement':

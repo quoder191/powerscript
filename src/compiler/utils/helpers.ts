@@ -72,10 +72,18 @@ export interface ExecutionResult {
 
 import type { PartialCompilerSecurityPolicy } from '../security-policy.ts';
 
+export interface AuthorizedRequestPayload {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: unknown;
+}
+
 export interface ExecuteSyncOptions {
   stdin?: string[];
   securityPolicy?: PartialCompilerSecurityPolicy;
   ephemeral?: boolean;
+  onAuthorizedRequest?: (req: AuthorizedRequestPayload) => Promise<unknown> | unknown;
 }
 
 export type GuiEventDispatcher = (
@@ -101,6 +109,7 @@ export interface ExecuteAsyncOptions {
   onBrowser?: (url: string) => void;
   onVisual?: (item: VisualOutputItem) => void;
   onServerStart?: (port: number, routes: RegisteredRouteInfo[]) => void;
+  onAuthorizedRequest?: (req: AuthorizedRequestPayload) => Promise<unknown> | unknown;
   registerGuiDispatcher?: (dispatcher: GuiEventDispatcher) => void;
   signal?: AbortSignal;
   securityPolicy?: PartialCompilerSecurityPolicy;

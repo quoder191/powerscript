@@ -221,7 +221,9 @@ export class Lexer {
         }
         // Only treat Newline as statement boundary if next token starts a statement
         if (t === TokenType.Newline && i < idx) {
-          const nextTok = this.tokens[i + 1].type;
+          const nextTokObj = this.tokens[i + 1];
+          const nextTok = nextTokObj.type;
+          const nextLex = nextTokObj.lexeme;
           if (
             nextTok === TokenType.Class ||
             nextTok === TokenType.Struct ||
@@ -244,7 +246,12 @@ export class Lexer {
             nextTok === TokenType.Repeat ||
             nextTok === TokenType.Try ||
             nextTok === TokenType.Catch ||
-            nextTok === TokenType.Scope
+            nextTok === TokenType.Scope ||
+            (nextTok === TokenType.Identifier &&
+              (nextLex === 'private' ||
+                nextLex === 'public' ||
+                nextLex === 'protected' ||
+                nextLex === 'secret'))
           ) {
             stmtStart = i + 1;
             break;
@@ -254,7 +261,8 @@ export class Lexer {
     }
 
     while (stmtStart <= idx) {
-      const t = this.tokens[stmtStart].type;
+      const tok = this.tokens[stmtStart];
+      const t = tok.type;
       if (
         t === TokenType.Newline ||
         t === TokenType.Export ||
@@ -262,10 +270,32 @@ export class Lexer {
         t === TokenType.Priv ||
         t === TokenType.Prot ||
         t === TokenType.Override ||
-        t === TokenType.Static
+        t === TokenType.Static ||
+        (t === TokenType.Identifier &&
+          stmtStart < idx &&
+          (tok.lexeme === 'private' || tok.lexeme === 'public' || tok.lexeme === 'protected'))
       ) {
         stmtStart++;
         continue;
+      }
+      if (
+        t === TokenType.Identifier &&
+        tok.lexeme === 'secret' &&
+        stmtStart + 1 <= idx &&
+        this.tokens[stmtStart + 1].type === TokenType.Class
+      ) {
+        return true;
+      }
+      if (t === TokenType.Identifier && tok.lexeme === 'realm') {
+        return true;
+      }
+      if (
+        t === TokenType.Identifier &&
+        stmtStart + 1 <= idx &&
+        this.tokens[stmtStart + 1].type === TokenType.LeftParen &&
+        this.tokens[idx].type === TokenType.RightParen
+      ) {
+        return true;
       }
       return (
         t === TokenType.Class ||

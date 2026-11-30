@@ -86,6 +86,17 @@ export {
     type CapabilitySecurityResult
 } from "./capability-security";
 
+export {
+    PrivateRealmsAnalyzer,
+    ALL_PPR_CAPABILITIES,
+    PPR_CAPABILITY_SET,
+    PPR_ISOLATION_GUARANTEES,
+    createWorkerRealmBridge,
+    type PprCapability,
+    type PprAnalysisResult,
+    type WorkerRealmBridge,
+} from "./private-realms";
+
 // ==========================================
 // 6. Default Export
 // ==========================================

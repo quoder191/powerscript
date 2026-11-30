@@ -122,6 +122,12 @@ const STDLIB_RETURN_TYPES: Record<string, string> = {
   Dict: 'dict',
   Stack: 'stack',
   Queue: 'queue',
+  LinkedList: 'linkedlist',
+  linkedlist: 'linkedlist',
+  SinglyLinkedList: 'linkedlist',
+  singlylinkedlist: 'linkedlist',
+  DoublyLinkedList: 'linkedlist',
+  doublylinkedlist: 'linkedlist',
   Set: 'set',
   button: 'GuiElement',
   text: 'GuiElement',
@@ -397,6 +403,7 @@ export class TypeChecker {
     if (exp === 'number') return act === 'int' || act === 'float' || act === 'number';
     if (exp === 'float') return act === 'float' || act === 'int' || act === 'number';
     if (exp === 'int') return act === 'int';
+    if (exp === 'secret') return true;
     if (exp === act) return true;
     if (this.isSubclassOf(act, exp)) return true;
 
@@ -633,15 +640,17 @@ export class TypeChecker {
           }
         }
 
-        const declaredInferred = stmt.typeAnnotation
-          ? stmt.typeAnnotation.nullable
-            ? inferred === 'null'
-              ? 'null'
-              : `${this.normalizeTypeName(stmt.typeAnnotation.name)}?`
-            : stmt.typeAnnotation.unionTypes?.length
-              ? undefined
-              : this.normalizeTypeName(stmt.typeAnnotation.name)
-          : inferred;
+        const declaredInferred = stmt.isSecret
+          ? 'secret'
+          : stmt.typeAnnotation
+            ? stmt.typeAnnotation.nullable
+              ? inferred === 'null'
+                ? 'null'
+                : `${this.normalizeTypeName(stmt.typeAnnotation.name)}?`
+              : stmt.typeAnnotation.unionTypes?.length
+                ? undefined
+                : this.normalizeTypeName(stmt.typeAnnotation.name)
+            : inferred;
 
         this.declareVar(stmt.name, {
           annotation: stmt.typeAnnotation,
@@ -909,6 +918,16 @@ export class TypeChecker {
       case 'ScopeStatement':
         this.checkBlock(stmt.body);
         break;
+
+      case 'PrivateRealmDeclaration': {
+        this.pushScope();
+        for (const inner of stmt.body.statements) {
+          this.registerTopLevelDeclaration(inner);
+        }
+        this.checkBlock(stmt.body, false);
+        this.popScope();
+        break;
+      }
 
       case 'ExpressionStatement':
         this.checkExpression(stmt.expression);

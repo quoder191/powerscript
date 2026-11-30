@@ -83,6 +83,21 @@ function createPolicyBoundedFetch(networkPolicy: CompilerSecurityPolicy['network
   }) as typeof fetch;
 }
 
+function createPolicyAuthorizedFetcher(
+  networkPolicy: CompilerSecurityPolicy['network'],
+  onAuthorizedRequest?: ExecuteAsyncOptions['onAuthorizedRequest']
+) {
+  const hostFetch = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
+  const manager = new NetworkPolicyManager(networkPolicy);
+  return async (
+    rawUrl: string,
+    opts: { method?: string; headers?: Record<string, string>; body?: unknown; credentials?: string } | undefined,
+    authHeaderValue: string
+  ) => {
+    return manager.executeAuthorizedFetch(hostFetch, rawUrl, opts, authHeaderValue, onAuthorizedRequest);
+  };
+}
+
 const MAX_SANDBOX_LOG_LINES = 2000;
 const MAX_SANDBOX_LOG_LINE_CHARS = 4096;
 const MAX_SANDBOX_TOTAL_LOG_CHARS = 262_144;
@@ -158,15 +173,22 @@ export function wrapCompiledCodeSync(
     "use strict";
     ${buildSandboxHardeningLine(freezeRealmPrototypes)}
     ${buildGlobalThisShadowLine(globalThisMode)}
-    ${code}
-    if (typeof __ejs !== "undefined" && __ejs.yourgui && typeof __ejs.yourgui.flush === "function") {
-      __ejs.yourgui.flush();
+    try {
+      ${code}
+      if (typeof __ejs !== "undefined" && __ejs.yourgui && typeof __ejs.yourgui.flush === "function") {
+        __ejs.yourgui.flush();
+      }
+      return typeof __ejs !== "undefined" ? {
+        pointerEvents: __ejs.pointerEvents,
+        visualOutputs: __ejs.visualOutputs || [],
+        registeredRoutes: (__ejs.registeredRoutes || []).map(r => ({ method: r.method, path: r.path }))
+      } : { pointerEvents: [], visualOutputs: [], registeredRoutes: [] };
+    } catch (__ppr_err) {
+      if (typeof __ejs !== "undefined" && __ejs.__ppr && typeof __ejs.__ppr.scrubError === "function") {
+        throw __ejs.__ppr.scrubError(__ppr_err);
+      }
+      throw __ppr_err;
     }
-    return typeof __ejs !== "undefined" ? {
-      pointerEvents: __ejs.pointerEvents,
-      visualOutputs: __ejs.visualOutputs || [],
-      registeredRoutes: (__ejs.registeredRoutes || []).map(r => ({ method: r.method, path: r.path }))
-    } : { pointerEvents: [], visualOutputs: [], registeredRoutes: [] };
   `;
 }
 
@@ -180,15 +202,22 @@ export function wrapCompiledCodeAsync(
     ${buildSandboxHardeningLine(freezeRealmPrototypes)}
     ${buildGlobalThisShadowLine(globalThisMode)}
     return (async () => {
-      ${code}
-      if (typeof __ejs !== "undefined" && __ejs.yourgui && typeof __ejs.yourgui.flush === "function") {
-        __ejs.yourgui.flush();
+      try {
+        ${code}
+        if (typeof __ejs !== "undefined" && __ejs.yourgui && typeof __ejs.yourgui.flush === "function") {
+          __ejs.yourgui.flush();
+        }
+        return typeof __ejs !== "undefined" ? {
+          pointerEvents: __ejs.pointerEvents,
+          visualOutputs: __ejs.visualOutputs || [],
+          registeredRoutes: (__ejs.registeredRoutes || []).map(r => ({ method: r.method, path: r.path }))
+        } : { pointerEvents: [], visualOutputs: [], registeredRoutes: [] };
+      } catch (__ppr_err) {
+        if (typeof __ejs !== "undefined" && __ejs.__ppr && typeof __ejs.__ppr.scrubError === "function") {
+          throw __ejs.__ppr.scrubError(__ppr_err);
+        }
+        throw __ppr_err;
       }
-      return typeof __ejs !== "undefined" ? {
-        pointerEvents: __ejs.pointerEvents,
-        visualOutputs: __ejs.visualOutputs || [],
-        registeredRoutes: (__ejs.registeredRoutes || []).map(r => ({ method: r.method, path: r.path }))
-      } : { pointerEvents: [], visualOutputs: [], registeredRoutes: [] };
     })();
   `;
 }
@@ -204,6 +233,12 @@ function createHardenedVmContext(
   policy: CompilerSecurityPolicy
 ): Record<string, unknown> {
   const boundedFetch = createPolicyBoundedFetch(policy.network);
+  const authorizedFetch = createPolicyAuthorizedFetcher(
+    policy.network,
+    typeof ioHandler.onAuthorizedRequest === 'function'
+      ? (ioHandler.onAuthorizedRequest as ExecuteAsyncOptions['onAuthorizedRequest'])
+      : undefined
+  );
   const context = vm.createContext(Object.create(null), {
     name,
     codeGeneration: { strings: false, wasm: false },
@@ -215,6 +250,7 @@ function createHardenedVmContext(
       warn: capturedConsole.warn,
       error: capturedConsole.error,
       fetch: boundedFetch,
+      authorizedFetch,
       stdin: [...stdin],
       io: ioHandler,
       globalThisMode: policy.globals.globalThisMode,
@@ -306,6 +342,7 @@ function createHardenedVmContext(
       globalThis.location = safeLocation;
       globalThis.fetch = vmFetch;
       globalThis.__ejs_fetch = vmFetch;
+      globalThis.__ejs_authorized_fetch = async (url, opts, authVal) => B.authorizedFetch(url, opts, authVal);
       globalThis.__ejs_Proxy = __vmProxy;
       globalThis.__ejs_stdin = Array.isArray(B.stdin) ? [...B.stdin] : [];
       globalThis.__ejs_io = vmIo;
@@ -380,7 +417,7 @@ export function runSyncInSandbox(
   const logs: string[] = [];
   const start = performance.now();
   const capturedConsole = createCapturedConsole(logs);
-  const ioHandler = { sandboxed: true };
+  const ioHandler = { sandboxed: true, onAuthorizedRequest: options.onAuthorizedRequest };
   const stdin = options.stdin ?? [];
   const policy = new SecurityPolicyManager(options.securityPolicy).policy;
 
@@ -725,6 +762,7 @@ export async function runAsyncInSandbox(
       onBrowser: options.onBrowser,
       onVisual: options.onVisual,
       onServerStart: options.onServerStart,
+      onAuthorizedRequest: options.onAuthorizedRequest,
       registerGuiDispatcher: options.registerGuiDispatcher,
     };
 
